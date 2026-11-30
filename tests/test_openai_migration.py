@@ -138,7 +138,8 @@ class OpenAiMigrationTests(unittest.TestCase):
     def test_general_chat_and_provider_failures(self):
         sdk = Mock()
         sdk.responses.parse.return_value = SimpleNamespace(
-            status="completed", output_parsed=chat_service.RouteSchema(intent="GENERAL", reason="greeting"))
+            status="completed", output_parsed=chat_service.RouteSchema(
+                intent="GENERAL", reason="greeting", source_required=False, general_reason="social"))
         sdk.responses.create.return_value = SimpleNamespace(status="completed", output_text="Xin chào bạn!")
         with patch.object(chat_service, "get_client", return_value=sdk):
             response = self.client.post("/api/chat", json={"question": "Chào", "history": []})
@@ -154,7 +155,8 @@ class OpenAiMigrationTests(unittest.TestCase):
     def test_chat_collects_usage_in_json_response(self):
         sdk = Mock()
         sdk.responses.parse.return_value = SimpleNamespace(
-            status="completed", output_parsed=chat_service.RouteSchema(intent="GENERAL", reason="greeting"),
+            status="completed", output_parsed=chat_service.RouteSchema(
+                intent="GENERAL", reason="greeting", source_required=False, general_reason="social"),
         )
         sdk.responses.create.return_value = SimpleNamespace(
             status="completed", output_text="Hello.", usage={"input_tokens": 10, "output_tokens": 5},
@@ -172,6 +174,45 @@ class OpenAiMigrationTests(unittest.TestCase):
         usage, = response.json()["usage"]
         self.assertEqual(usage["operation"], "chat_generation")
         self.assertEqual(usage["totalTokens"], 15)
+
+    def test_router_requires_an_explicit_exception_to_use_general_knowledge(self):
+        general = {"intent": "GENERAL", "source_required": False}
+        scenarios = (
+            ("Theo giáo trình, điều này nghĩa là gì?", [], {
+                **general, "source_required": True, "general_reason": "explicit_general_knowledge",
+            }, False),
+            ("Giải thích định lý Bayes", [], general, False),
+            ("Cho ví dụ cụ thể hơn", [{"sender": "assistant", "text": "Giáo trình đang nói về bế tắc."}],
+             {"intent": "RAG", "source_required": True}, False),
+            ("Tính chất này áp dụng khi nào?", [],
+             {**general, "general_reason": "missing_documents"}, False),
+            ("Chào Mora", [], {**general, "general_reason": "social"}, True),
+            ("Viết email xin nghỉ", [], {**general, "general_reason": "standalone_non_study_task"}, True),
+            ("Hãy giải thích bằng kiến thức chung", [],
+             {**general, "general_reason": "explicit_general_knowledge"}, True),
+        )
+        for question, history, verdict, expected in scenarios:
+            with (
+                self.subTest(question=question),
+                patch.object(chat_service, "get_client", return_value=Mock()),
+                patch.object(chat_service, "generate", return_value=json.dumps(verdict)) as router,
+                patch.object(chat_service.MultiAgentOrchestrator, "general_chat_agent",
+                             return_value=("Trả lời chung", "")) as general_chat,
+            ):
+                response = self.client.post("/api/chat", json={
+                    "question": question, "history": history, "documentIds": [],
+                })
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["answerFound"], expected)
+                self.assertEqual(response.json()["citations"], [])
+                if expected:
+                    general_chat.assert_called_once()
+                else:
+                    general_chat.assert_not_called()
+                    self.assertIn("chưa tìm được đủ căn cứ", response.json()["answer"])
+                self.assertIn(question, router.call_args.args[2])
+                for message in history:
+                    self.assertIn(message["text"], router.call_args.args[2])
 
     def test_citations_and_summary_preserve_contract(self):
         citation = {"pageNumber": 2, "quote": "Nguồn", "documentId": 7, "documentName": "Bài học"}
