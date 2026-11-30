@@ -26,7 +26,7 @@ class OpenAiMigrationTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(app)
 
-    def test_follow_ups_use_contextual_retrieval_on_both_chat_endpoints(self):
+    def test_follow_ups_use_contextual_retrieval(self):
         history = [{"sender": "assistant", "text": "Bốn điều kiện gây bế tắc (deadlock)."}]
         source = {"chunkId": "deadlock", "documentId": 12, "pageNumber": 5,
                   "content": "Điều kiện thứ ba là không thu hồi tài nguyên."}
@@ -35,56 +35,51 @@ class OpenAiMigrationTests(unittest.TestCase):
             ("So sánh nó với phần trên", "So sánh các điều kiện gây deadlock đã nêu."),
             ("Cho ví dụ cụ thể hơn đi", "Cho ví dụ cụ thể về điều kiện gây deadlock."),
         ):
-            for endpoint in ("/api/chat", "/api/chat/stream"):
-                with (
-                    self.subTest(question=question, endpoint=endpoint),
-                    patch.object(settings, "retrieval_enabled", True),
-                    patch.object(settings, "retrieval_top_k", 1),
-                    patch.object(chat_service, "get_client", return_value=Mock()) as get_client,
-                    patch.object(chat_service, "generate") as generate,
-                    patch.object(chat_service, "stream_text", return_value=iter(["Câu trả lời"])) as stream,
-                    patch("app.services.retrieval_service.embed", return_value=[[1.0]]) as embed,
-                    patch("app.services.retrieval_service.vector_store") as store,
-                    patch("app.services.retrieval_service.get_ranker") as get_ranker,
-                ):
-                    generate.side_effect = lambda *args, operation, **kwargs: json.dumps({
-                        "chat_router": {"intent": "RAG"},
-                        "rag_query_rewrite": {"query": query},
-                        "rag_generation": {"answer": "Câu trả lời", "citations": [], "hasSufficientInfo": True},
-                        "rag_evaluation": {"is_faithful": True, "hallucinations": [], "score": 1},
-                        "rag_citations": {"citations": []},
-                    }[operation])
-                    store.search_dense.return_value = [
-                        {"chunkId": "other", "documentId": 12, "pageNumber": 2, "content": "Điều kiện của định lý Bayes."}
-                    ]
-                    store.search_sparse.side_effect = lambda **args: [source] if "deadlock" in args["query"] else []
-                    get_ranker.return_value.rerank.return_value = [{"meta": source.copy(), "score": 0.9}]
-                    response = self.client.post(endpoint, json={
-                        "question": question, "spaceId": 4, "documentIds": [12],
-                        "history": history + [{"sender": "user", "text": question}],
-                    })
-                    self.assertEqual(response.status_code, 200)
-                    get_client.return_value.with_options.assert_called_once_with(timeout=2.0, max_retries=0)
-                    rewrite = next(call for call in generate.call_args_list
-                                   if call.kwargs["operation"] == "rag_query_rewrite")
-                    self.assertEqual(json.loads(rewrite.args[2])["history"], history)
-                    self.assertEqual(embed.call_args.args[1], [query])
-                    self.assertEqual(store.search_sparse.call_args.kwargs,
-                                     {"space_id": 4, "query": query,
-                                      "limit": settings.retrieval_sparse_limit, "document_ids": [12]})
-                    request = get_ranker.return_value.rerank.call_args.args[0]
-                    self.assertEqual(request.query, query)
-                    self.assertEqual({item["id"] for item in request.passages}, {"deadlock", "other"})
-                    if endpoint.endswith("/stream"):
-                        self.assertLess(response.text.index('"retrieving"'), response.text.index("event: delta"))
-                        prompt = stream.call_args.args[2]
-                    else:
-                        self.assertEqual(set(response.json()), {"answer", "citations", "usage"})
-                        prompt = next(call.args[2] for call in generate.call_args_list
-                                      if call.kwargs["operation"] == "rag_generation")
-                    self.assertIn(question, prompt)
-                    self.assertIn(source["content"], prompt)
-                    self.assertNotIn("Điều kiện của định lý Bayes.", prompt)
+            with (
+                self.subTest(question=question),
+                patch.object(settings, "retrieval_enabled", True),
+                patch.object(settings, "retrieval_top_k", 1),
+                patch.object(chat_service, "get_client", return_value=Mock()) as get_client,
+                patch.object(chat_service, "generate") as generate,
+                patch("app.services.retrieval_service.embed", return_value=[[1.0]]) as embed,
+                patch("app.services.retrieval_service.vector_store") as store,
+                patch("app.services.retrieval_service.get_ranker") as get_ranker,
+            ):
+                generate.side_effect = lambda *args, operation, **kwargs: json.dumps({
+                    "chat_router": {"intent": "RAG"},
+                    "rag_query_rewrite": {"query": query},
+                    "rag_generation": {"answer": "Câu trả lời", "citations": [], "hasSufficientInfo": True},
+                    "rag_evaluation": {"is_faithful": True, "hallucinations": [], "score": 1},
+                }[operation])
+                store.search_dense.return_value = [
+                    {"chunkId": "other", "documentId": 12, "pageNumber": 2, "content": "Điều kiện của định lý Bayes."}
+                ]
+                store.search_sparse.side_effect = lambda **args: [source] if "deadlock" in args["query"] else []
+                get_ranker.return_value.rerank.return_value = [{"meta": source.copy(), "score": 0.9}]
+                response = self.client.post("/api/chat", json={
+                    "question": question, "spaceId": 4, "documentIds": [12],
+                    "history": history + [{"sender": "user", "text": question}],
+                })
+                self.assertEqual(response.status_code, 200)
+                get_client.return_value.with_options.assert_called_once_with(timeout=2.0, max_retries=0)
+                rewrite = next(call for call in generate.call_args_list
+                               if call.kwargs["operation"] == "rag_query_rewrite")
+                self.assertEqual(json.loads(rewrite.args[2])["history"], history)
+                self.assertEqual(embed.call_args.args[1], [query])
+                self.assertEqual(store.search_sparse.call_args.kwargs,
+                                 {"space_id": 4, "query": query,
+                                  "limit": settings.retrieval_sparse_limit, "document_ids": [12]})
+                request = get_ranker.return_value.rerank.call_args.args[0]
+                self.assertEqual(request.query, query)
+                self.assertEqual({item["id"] for item in request.passages}, {"deadlock", "other"})
+                self.assertEqual(set(response.json()), {"answerFound", "answer", "citations", "usage"})
+                self.assertTrue(response.json()["answerFound"])
+                prompt = next(call.args[2] for call in generate.call_args_list
+                              if call.kwargs["operation"] == "rag_generation")
+                self.assertIn(question, prompt)
+                self.assertIn(source["content"], prompt)
+                self.assertNotIn("Điều kiện của định lý Bayes.", prompt)
+
 
     def test_rewrite_skips_or_falls_back_to_original_question(self):
         question = "Điều kiện thứ ba nghĩa là gì?"
@@ -92,27 +87,30 @@ class OpenAiMigrationTests(unittest.TestCase):
         client = Mock()
         with patch.object(chat_service, "generate") as generate:
             for standalone, messages in (("Định lý Bayes là gì?", history), (question, [])):
-                self.assertEqual(chat_service.rewrite_retrieval_query(client, "model", standalone, messages, None),
+                self.assertEqual(chat_service.rewrite_retrieval_query(client, "model", standalone, messages),
                                  standalone)
             generate.assert_not_called()
             for result in (json.dumps({"query": question}), '{"query": " "}', "{}", TimeoutError(), RuntimeError()):
                 with self.subTest(result=result):
                     generate.side_effect = [result]
-                    self.assertEqual(chat_service.rewrite_retrieval_query(client, "model", question, history, None),
+                    self.assertEqual(chat_service.rewrite_retrieval_query(client, "model", question, history),
                                      question)
 
     def test_general_chat_and_disabled_retrieval_skip_rewrite(self):
         payload = {"question": "Cho ví dụ cụ thể hơn đi", "spaceId": 4,
-                   "history": [{"sender": "assistant", "text": "Đang học về bế tắc."}]}
+                   "history": [{"sender": "assistant", "text": "Deadlock"}]}
         with (
             patch.object(chat_service, "get_client", return_value=Mock()),
             patch.object(settings, "retrieval_enabled", False),
             patch.object(chat_service, "rewrite_retrieval_query") as rewrite,
-            patch.object(chat_service, "stream_text", side_effect=lambda *args, **kwargs: iter(["Ví dụ"])),
+            patch.object(chat_service.MultiAgentOrchestrator, "route_agent", side_effect=["GENERAL", "RAG"]),
+            patch.object(chat_service.MultiAgentOrchestrator, "general_chat_agent", return_value=("Example", "")),
         ):
-            for document_ids in ([], [12]):
-                response = self.client.post("/api/chat/stream", json={**payload, "documentIds": document_ids})
-                self.assertIn("event: delta", response.text)
+            for document_ids, expected_found in (([], True), ([12], False)):
+                response = self.client.post("/api/chat", json={**payload, "documentIds": document_ids})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["answerFound"], expected_found)
+                self.assertEqual(response.json()["citations"], [])
             rewrite.assert_not_called()
 
     def test_liveness_health_endpoint_is_public_and_lightweight(self):
@@ -121,7 +119,7 @@ class OpenAiMigrationTests(unittest.TestCase):
         self.assertEqual(response.json(), {"status": "ok"})
 
     def test_missing_server_key_is_service_error_and_settings_endpoints_are_removed(self):
-        with patch.object(settings, "openai_api_key", None):
+        with patch.object(settings, "openai_api_key", None), patch.object(openai_service, "refresh_runtime_config"):
             response = self.client.post("/api/chat", json={"question": "Xin chào", "history": []})
         self.assertEqual(response.status_code, 503)
         self.assertNotIn("API Key", response.json()["detail"])
@@ -153,7 +151,29 @@ class OpenAiMigrationTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 503)
                 self.assertNotIn("secret-value", response.text)
 
-    def test_rag_citations_and_summary_preserve_contract(self):
+    def test_chat_collects_usage_in_json_response(self):
+        sdk = Mock()
+        sdk.responses.parse.return_value = SimpleNamespace(
+            status="completed", output_parsed=chat_service.RouteSchema(intent="GENERAL", reason="greeting"),
+        )
+        sdk.responses.create.return_value = SimpleNamespace(
+            status="completed", output_text="Hello.", usage={"input_tokens": 10, "output_tokens": 5},
+        )
+        with (
+            patch.object(chat_service, "get_client", return_value=sdk),
+            patch.object(settings, "openai_model", "test-model"),
+            patch.object(settings, "ai_usage_vnd_per_usd", 25000),
+            patch.object(settings, "ai_usage_pricing_version", "test"),
+            patch.object(type(settings), "model_prices", return_value={"test-model": {"input": 1, "output": 1}}),
+        ):
+            response = self.client.post("/api/chat", json={"question": "Hello", "history": []})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["answerFound"])
+        usage, = response.json()["usage"]
+        self.assertEqual(usage["operation"], "chat_generation")
+        self.assertEqual(usage["totalTokens"], 15)
+
+    def test_citations_and_summary_preserve_contract(self):
         citation = {"pageNumber": 2, "quote": "Nguồn", "documentId": 7, "documentName": "Bài học"}
         with patch.object(chat_service, "get_client", return_value=Mock()), patch.object(chat_service, "generate") as generate:
             generate.side_effect = [
@@ -171,7 +191,31 @@ class OpenAiMigrationTests(unittest.TestCase):
             generate.side_effect = None
             generate.return_value = "Tóm tắt"
             response = self.client.post("/api/chat/summarize", json={"history": [{"sender": "user", "text": "Hỏi"}]})
-            self.assertEqual(response.json(), {"summary": "Tóm tắt"})
+            self.assertEqual(response.json(), {"summary": "Tóm tắt", "usage": []})
+
+    def test_evaluator_failure_returns_api_error(self):
+        with patch.object(chat_service, "get_client", return_value=Mock()), patch.object(
+            chat_service, "generate"
+        ) as generate:
+            generate.side_effect = [
+                json.dumps({"intent": "RAG"}),
+                json.dumps({"answer": "Unverified", "citations": [], "hasSufficientInfo": True}),
+                RuntimeError("Evaluator unavailable"),
+            ]
+            response = self.client.post("/api/chat", json={
+                "question": "What does the document say?",
+                "history": [],
+                "context": [{"pageNumber": 1, "text": "Document text"}],
+            })
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn("Unverified", response.text)
+
+    def test_chat_routes_only_return_json(self):
+        paths = app.openapi()["paths"]
+        self.assertEqual({path for path in paths if path.startswith("/api/chat")},
+                         {"/api/chat", "/api/chat/summarize"})
+        self.assertEqual(set(paths["/api/chat"]["post"]["responses"]["200"]["content"]),
+                         {"application/json"})
 
     def test_pdf_pages_sent_as_pdf_and_markdown_retained(self):
         writer = pypdf.PdfWriter()

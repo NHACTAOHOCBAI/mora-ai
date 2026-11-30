@@ -4,10 +4,10 @@ import time
 from typing import List, Tuple, Optional
 from pydantic import BaseModel
 from loguru import logger
-from app.services.openai_service import get_client, generate, stream_text, AI_ERROR
-from app.core.stream_control import finish, is_cancel_requested, start
+from app.services.openai_service import get_client, generate, AI_ERROR
 
 from app.core.config import settings
+from app.core.chat_progress import report_progress
 from app.core.execution_trace import event, failure, execution_trace
 from app.schemas.chat import ChatRequest, ChatResponse, Citation, ChatSummarizeRequest, ChatSummarizeResponse
 
@@ -47,9 +47,6 @@ class EvaluationSchema(BaseModel):
     hallucinations: List[str]
     score: float  # 0.0 to 1.0
 
-class CitationListSchema(BaseModel):
-    citations: List[CitationSchema]
-
 class RetrievalQuerySchema(BaseModel):
     query: str
 
@@ -63,7 +60,7 @@ FOLLOW_UP_PATTERN = re.compile(
 )
 
 
-def rewrite_retrieval_query(client, model, question, history, usage_sink):
+def rewrite_retrieval_query(client, model, question, history):
     started = time.perf_counter()
     query = question
     status = "skipped"
@@ -85,7 +82,7 @@ def rewrite_retrieval_query(client, model, question, history, usage_sink):
             result = generate(
                 client.with_options(timeout=2.0, max_retries=0), model,
                 json.dumps({"question": question, "history": recent}, ensure_ascii=False),
-                instructions, RetrievalQuerySchema, operation="rag_query_rewrite", usage_sink=usage_sink,
+                instructions, RetrievalQuerySchema, operation="rag_query_rewrite",
             )
             rewritten = RetrievalQuerySchema.model_validate_json(result).query.strip()
             if rewritten and rewritten != question.strip():
@@ -138,7 +135,6 @@ class MultiAgentOrchestrator:
         space_id: Optional[int] = None, 
         raw_context: List[dict] = None,
         document_ids: Optional[List[int]] = None,
-        usage_sink: list | None = None,
         *,
         history: list[dict] | None = None,
     ) -> List[dict]:
@@ -146,13 +142,12 @@ class MultiAgentOrchestrator:
         if space_id and settings.retrieval_enabled and document_ids != []:
             try:
                 from app.services.retrieval_service import hybrid_retrieve
-                query = rewrite_retrieval_query(self.client, self.chat_model, question, history, usage_sink)
+                query = rewrite_retrieval_query(self.client, self.chat_model, question, history)
                 retrieved_chunks = hybrid_retrieve(
                     query=query,
                     space_id=space_id,
                     openai_client=self.client,
                     document_ids=document_ids,
-                    usage_sink=usage_sink
                 )
                 if retrieved_chunks:
                     event("retrieval", contextSource="hybrid")
@@ -300,11 +295,12 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
     
     # 2. Xử lý theo phân loại
     is_rag_success = False
-    qc_unavailable = False
+    insufficient_reason = None
     qc_status = "not_run"
     filtered_context = []
 
     if intent == "RAG":
+        report_progress(request.request_id, "retrieving")
         t_retrieval_start = time.perf_counter()
         filtered_context = orchestrator.retrieval_agent(
             question=request.question, 
@@ -316,13 +312,14 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
         t_retrieval = time.perf_counter() - t_retrieval_start
         
         if not filtered_context:
-            logger.warning(f"[Orchestrator] Không tìm thấy ngữ cảnh nào cho câu hỏi RAG: '{request.question}'. Sẽ chuyển sang GENERAL fallback.")
+            insufficient_reason = "no_context"
         else:
             max_retries = 2
             for attempt in range(max_retries):
                 attempts_count = attempt + 1
                 logger.info(f"[Orchestrator] Synthesis attempt {attempt + 1}")
                 
+                report_progress(request.request_id, "writing" if attempt == 0 else "rewriting")
                 t_synth_start = time.perf_counter()
                 rag_result = orchestrator.synthesis_agent(request.question, filtered_context, request.chat_summary or "", history)
                 t_synth = time.perf_counter() - t_synth_start
@@ -330,20 +327,20 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                 
                 has_info = rag_result.get("hasSufficientInfo", True)
                 if not has_info:
-                    logger.warning("[Orchestrator] Document lacks sufficient info (hasSufficientInfo=False). Triggering fallback.")
+                    insufficient_reason = "insufficient_context"
                     break
                 
                 answer = rag_result.get("answer", "")
                 citations = rag_result.get("citations", [])
                 
                 # Evaluator Agent kiểm QC câu trả lời
+                report_progress(request.request_id, "checking")
                 t_eval_start = time.perf_counter()
                 is_faithful, score = orchestrator.evaluator_agent(answer, filtered_context)
                 t_eval = time.perf_counter() - t_eval_start
                 t_eval_total += t_eval
                 
                 if score is None:
-                    qc_unavailable = True
                     qc_status = "error"
                     break
                 if is_faithful or score >= 0.7:
@@ -356,19 +353,17 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                     logger.warning(f"[Orchestrator] QC failed with score {score} (Synthesis: {t_synth:.2f}s, Evaluator: {t_eval:.2f}s). Retrying synthesis...")
 
     # Nếu intent là GENERAL, hoặc RAG fail (không có context, hoặc thiếu info)
-    if intent == "GENERAL" or (intent == "RAG" and not is_rag_success and not qc_unavailable):
-        logger.info("[Orchestrator] Executing General Chat Agent (either intended or via RAG Fallback)")
+    if intent == "GENERAL":
+        report_progress(request.request_id, "writing")
         t_synth_start = time.perf_counter()
-        general_answer, prompt_sent = orchestrator.general_chat_agent(request.question, request.chat_summary or "", history)
+        answer, _ = orchestrator.general_chat_agent(request.question, request.chat_summary or "", history)
         t_synthesis_total += time.perf_counter() - t_synth_start
-        
-        if intent == "RAG":
-            # Tiền tố thông báo fallback
-            answer = "⚠️ *Tài liệu học tập không chứa thông tin để trả lời câu hỏi này. Tuy nhiên, dựa trên kiến thức chung của AI:*\n\n" + general_answer
-        else:
-            answer = general_answer
-            
-        citations = []
+    elif not is_rag_success:
+        if qc_status == "failed" and insufficient_reason is None:
+            insufficient_reason = "qc_rejected"
+        if qc_status != "error":
+            answer = "Mình chưa tìm được đủ căn cứ trong tài liệu để trả lời câu hỏi này."
+            citations = []
 
     t_total = time.perf_counter() - t_start
     if intent == "RAG":
@@ -414,85 +409,16 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
         for item in unique_citations.values()
     ]
         
-    event("pipeline", intent=intent, fallback=intent == "RAG" and not is_rag_success and not qc_unavailable,
+    event("pipeline", intent=intent, fallback=False, insufficientReason=insufficient_reason,
           qcStatus=qc_status, contexts=filtered_context, synthesisAttempts=attempts_count,
           timings={"totalMs": (time.perf_counter() - t_start) * 1000,
                    "routerMs": t_router * 1000, "retrievalMs": t_retrieval * 1000,
                    "synthesisMs": t_synthesis_total * 1000, "evaluatorMs": t_eval_total * 1000})
     return ChatResponse(
+        answerFound=intent == "GENERAL" or is_rag_success,
         answer=answer,
         citations=citations_mapped,
     )
-
-def generate_chat_response_stream(request: ChatRequest, usage_sink: list | None = None):
-    """Run routing/retrieval first, then yield answer text as OpenAI generates it.
-
-    Citations are extracted after text generation so they never block the first token.
-    """
-    orchestrator = MultiAgentOrchestrator()
-    stream_control = start(request.stream_id, orchestrator.client) if request.stream_id else None
-    history = [{"sender": h.sender, "text": h.text} for h in request.history]
-    space_id = request.space_id or request.spaceId
-    document_ids = request.document_ids if request.document_ids is not None else request.documentIds
-    raw_context = [{"pageNumber": c.pageNumber, "text": c.text, "documentName": c.documentName,
-                    "documentId": c.documentId, "sectionPath": c.sectionPath} for c in (request.context or [])]
-    # Streaming must not wait for a separate router-model completion.  In a Space,
-    # an explicit ready-document scope is the user's intent to ask the documents.
-    context = []
-    intent = "RAG" if document_ids else "GENERAL"
-    if intent == "RAG":
-        yield "status", {"stage": "retrieving"}
-        context = orchestrator.retrieval_agent(request.question, space_id, raw_context, document_ids,
-                                               usage_sink=usage_sink, history=history)
-
-    if intent == "RAG" and context:
-        context_str = "\n---\n".join(
-            f"Tài liệu: {c.get('documentName') or c.get('documentId')} | Trang: {c.get('pageNumber')}\n{c.get('text', '')}"
-            for c in context)
-        instructions = ("Bạn là trợ lý học tập Mora. Chỉ trả lời bằng thông tin được hỗ trợ bởi tài liệu. "
-                        "Nếu thiếu dữ kiện, nói rõ phần nào không có trong tài liệu. Dùng Markdown rõ ràng.")
-        prompt = f"--- TÀI LIỆU ---\n{context_str}\n--- LỊCH SỬ ---\n" + \
-                 "\n".join(f"{h['sender']}: {h['text']}" for h in history[-12:]) + \
-                 f"\n--- CÂU HỎI ---\n{request.question}"
-    else:
-        if intent == "RAG":
-            prefix = "⚠️ *Tài liệu học tập không chứa thông tin để trả lời câu hỏi này. Tuy nhiên, dựa trên kiến thức chung của AI:*\n\n"
-        else:
-            prefix = ""
-        instructions = ("Bạn là Trợ lý Học tập AI Mora. Trả lời tự nhiên, chính xác, dùng Markdown rõ ràng "
-                        "với tiêu đề và danh sách khi phù hợp.")
-        prompt = "--- LỊCH SỬ ---\n" + "\n".join(f"{h['sender']}: {h['text']}" for h in history[-12:]) + f"\n--- CÂU HỎI ---\n{request.question}"
-        if prefix:
-            yield "delta", {"text": prefix}
-
-    yield "status", {"stage": "generating"}
-    answer_parts = []
-    stream_operation = "rag_generation" if intent == "RAG" and context else "chat_generation"
-    for delta in stream_text(orchestrator.client, orchestrator.chat_model, prompt, instructions,
-                             stream_operation, usage_sink=usage_sink, stream_control=stream_control):
-        answer_parts.append(delta)
-        yield "delta", {"text": delta}
-    answer = "".join(answer_parts)
-
-    citations = []
-    if not is_cancel_requested(stream_control) and intent == "RAG" and context and answer.strip():
-        yield "status", {"stage": "citing"}
-        citation_prompt = (f"Câu trả lời:\n{answer}\n\nNgữ cảnh:\n" +
-                           "\n---\n".join(json.dumps(c, ensure_ascii=False) for c in context) +
-                           "\n\nChỉ trả các trích dẫn trực tiếp hỗ trợ câu trả lời.")
-        citation_instruction = "Trích xuất citations chính xác từ ngữ cảnh. Không bịa quote, trang hoặc tài liệu."
-        try:
-            result = json.loads(generate(orchestrator.client, orchestrator.chat_model, citation_prompt,
-                                         citation_instruction, CitationListSchema, operation="rag_citations",
-                                         usage_sink=usage_sink))
-            citations = result.get("citations", [])
-        except Exception as error:
-            failure("citations", error)
-    if not is_cancel_requested(stream_control):
-        yield "citations", {"citations": citations}
-    yield "usage", {"usage": usage_sink or []}
-    if request.stream_id:
-        finish(request.stream_id, stream_control)
 
 def generate_chat_summary(request: ChatSummarizeRequest) -> ChatSummarizeResponse:
     client = get_client()

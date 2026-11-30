@@ -20,13 +20,8 @@ def _value(usage: Any, name: str) -> int:
     return int(value or 0)
 
 
-def record_usage(response: Any, model: str, operation: str, sink: list | None = None) -> dict | None:
-    """Collect a provider usage record.
-
-    ``sink`` is used by synchronous SSE generators, which may resume on a
-    different worker thread and therefore cannot safely rely on ContextVar.
-    """
-    events = sink if sink is not None else _events.get()
+def record_usage(response: Any, model: str, operation: str) -> dict | None:
+    events = _events.get()
     usage = getattr(response, "usage", None)
     if events is None or usage is None:
         return None

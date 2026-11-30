@@ -1,3 +1,4 @@
+from uuid import UUID
 from pydantic import BaseModel, Field
 from typing import List, Optional
 
@@ -13,6 +14,7 @@ class ChatHistoryItem(BaseModel):
     text: str
 
 class ChatRequest(BaseModel):
+    request_id: UUID | None = None
     question: str
     context: Optional[List[ChatContextItem]] = []
     history: List[ChatHistoryItem]
@@ -23,7 +25,6 @@ class ChatRequest(BaseModel):
     documentId: Optional[int] = None
     document_ids: Optional[List[int]] = None
     documentIds: Optional[List[int]] = None
-    stream_id: Optional[str] = None
 
 class Citation(BaseModel):
     pageNumber: int
@@ -32,6 +33,7 @@ class Citation(BaseModel):
     documentName: Optional[str] = None
 
 class ChatResponse(BaseModel):
+    answerFound: bool
     answer: str
     citations: List[Citation]
     usage: List[dict] = []

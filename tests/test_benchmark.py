@@ -2,6 +2,7 @@ import asyncio
 import unittest
 import importlib
 import sys
+from uuid import uuid4
 from unittest.mock import patch, MagicMock, AsyncMock
 from types import SimpleNamespace
 from pydantic import ValidationError
@@ -12,7 +13,8 @@ from app.services.benchmark_service import ExecuteSample, ScoreSample, execute, 
 
 
 class TraceTests(unittest.TestCase):
-    def run_pipeline(self, intent="RAG", sufficient=True, faithful=True, unavailable=False):
+    def run_pipeline(self, intent="RAG", sufficient=True, faithful=True, unavailable=False, verdicts=None,
+                     request_id=None, no_context=False):
         trace = {"errors": []}
         token = execution_trace.set(trace)
         try:
@@ -20,13 +22,42 @@ class TraceTests(unittest.TestCase):
                 agent = factory.return_value
                 agent.route_agent.return_value = intent
                 agent.retrieval_agent.return_value = [{"text": "first", "pageNumber": 3}, {"text": "second", "pageNumber": 1}]
+                if no_context:
+                    agent.retrieval_agent.return_value = []
                 agent.synthesis_agent.return_value = {"answer": "answer", "citations": [], "hasSufficientInfo": sufficient}
                 agent.evaluator_agent.return_value = (False, None) if unavailable else (faithful, 1 if faithful else 0)
+                if verdicts is not None:
+                    agent.evaluator_agent.side_effect = verdicts
                 agent.general_chat_agent.return_value = ("general", "prompt")
-                response = generate_chat_response(ChatRequest(question="question", history=[]))
+                response = generate_chat_response(ChatRequest(question="question", history=[], request_id=request_id))
                 return trace, response, agent
         finally:
             execution_trace.reset(token)
+
+    def test_progress_reports_only_stages_that_run(self):
+        from unittest.mock import call
+
+        request_id = uuid4()
+        for options, stages in (
+            ({"intent": "GENERAL"}, ["writing"]),
+            ({}, ["retrieving", "writing", "checking"]),
+            ({"verdicts": [(False, 0.1), (True, 0.9)]},
+             ["retrieving", "writing", "checking", "rewriting", "checking"]),
+            ({"no_context": True}, ["retrieving"]),
+        ):
+            with self.subTest(options=options), patch("app.services.chat_service.report_progress") as report:
+                self.run_pipeline(request_id=request_id, **options)
+                self.assertEqual(report.call_args_list, [call(request_id, stage) for stage in stages])
+
+    def test_progress_callback_timeout_does_not_raise(self):
+        from app.core import chat_progress
+
+        with (
+            patch.object(chat_progress.settings, "ai_service_internal_key", "test-key"),
+            patch.object(chat_progress, "urlopen", side_effect=TimeoutError) as callback,
+        ):
+            chat_progress.report_progress(uuid4(), "writing")
+            self.assertEqual(callback.call_args.kwargs["timeout"], 0.4)
 
     def test_rag_preserves_context_order_and_response_contract(self):
         trace, response, _ = self.run_pipeline()
@@ -34,24 +65,38 @@ class TraceTests(unittest.TestCase):
         self.assertFalse(trace["pipeline"]["fallback"])
         self.assertEqual(trace["pipeline"]["synthesisAttempts"], 1)
         self.assertGreaterEqual(trace["pipeline"]["timings"]["totalMs"], 0)
-        self.assertEqual(set(response.model_dump()), {"answer", "citations", "condensedQuestion", "promptSent"})
+        self.assertEqual(set(response.model_dump()), {"answerFound", "answer", "citations", "usage"})
 
     def test_general_has_no_retrieval(self):
         trace, response, agent = self.run_pipeline(intent="GENERAL")
         agent.retrieval_agent.assert_not_called()
         self.assertEqual(trace["pipeline"]["contexts"], [])
         self.assertEqual(response.answer, "general")
+        self.assertTrue(response.answerFound)
 
-    def test_insufficient_info_falls_back(self):
+    def test_insufficient_info_returns_no_answer(self):
         trace, response, agent = self.run_pipeline(sufficient=False)
-        self.assertTrue(trace["pipeline"]["fallback"])
+        self.assertFalse(trace["pipeline"]["fallback"])
+        self.assertEqual(trace["pipeline"]["insufficientReason"], "insufficient_context")
+        self.assertFalse(response.answerFound)
+        self.assertEqual(response.citations, [])
         agent.evaluator_agent.assert_not_called()
-        self.assertIn("general", response.answer)
+        agent.general_chat_agent.assert_not_called()
 
     def test_failed_qc_retries_twice(self):
-        trace, _, _ = self.run_pipeline(faithful=False)
+        trace, response, agent = self.run_pipeline(faithful=False)
         self.assertEqual(trace["pipeline"]["synthesisAttempts"], 2)
-        self.assertTrue(trace["pipeline"]["fallback"])
+        self.assertFalse(trace["pipeline"]["fallback"])
+        self.assertEqual(trace["pipeline"]["insufficientReason"], "qc_rejected")
+        self.assertFalse(response.answerFound)
+        self.assertEqual(response.citations, [])
+        agent.general_chat_agent.assert_not_called()
+
+    def test_second_synthesis_can_pass(self):
+        trace, response, _ = self.run_pipeline(verdicts=[(False, 0.1), (True, 0.9)])
+        self.assertEqual(trace["pipeline"]["synthesisAttempts"], 2)
+        self.assertTrue(response.answerFound)
+        self.assertEqual(response.answer, "answer")
 
     def test_qc_unavailable_is_not_a_pass_or_general_fallback(self):
         trace, response, agent = self.run_pipeline(unavailable=True)
