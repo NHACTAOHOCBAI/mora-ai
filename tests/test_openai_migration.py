@@ -26,6 +26,95 @@ class OpenAiMigrationTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(app)
 
+    def test_follow_ups_use_contextual_retrieval_on_both_chat_endpoints(self):
+        history = [{"sender": "assistant", "text": "Bốn điều kiện gây bế tắc (deadlock)."}]
+        source = {"chunkId": "deadlock", "documentId": 12, "pageNumber": 5,
+                  "content": "Điều kiện thứ ba là không thu hồi tài nguyên."}
+        for question, query in (
+            ("Điều kiện thứ ba nghĩa là gì?", "Điều kiện thứ ba gây deadlock có ý nghĩa gì?"),
+            ("So sánh nó với phần trên", "So sánh các điều kiện gây deadlock đã nêu."),
+            ("Cho ví dụ cụ thể hơn đi", "Cho ví dụ cụ thể về điều kiện gây deadlock."),
+        ):
+            for endpoint in ("/api/chat", "/api/chat/stream"):
+                with (
+                    self.subTest(question=question, endpoint=endpoint),
+                    patch.object(settings, "retrieval_enabled", True),
+                    patch.object(settings, "retrieval_top_k", 1),
+                    patch.object(chat_service, "get_client", return_value=Mock()) as get_client,
+                    patch.object(chat_service, "generate") as generate,
+                    patch.object(chat_service, "stream_text", return_value=iter(["Câu trả lời"])) as stream,
+                    patch("app.services.retrieval_service.embed", return_value=[[1.0]]) as embed,
+                    patch("app.services.retrieval_service.vector_store") as store,
+                    patch("app.services.retrieval_service.get_ranker") as get_ranker,
+                ):
+                    generate.side_effect = lambda *args, operation, **kwargs: json.dumps({
+                        "chat_router": {"intent": "RAG"},
+                        "rag_query_rewrite": {"query": query},
+                        "rag_generation": {"answer": "Câu trả lời", "citations": [], "hasSufficientInfo": True},
+                        "rag_evaluation": {"is_faithful": True, "hallucinations": [], "score": 1},
+                        "rag_citations": {"citations": []},
+                    }[operation])
+                    store.search_dense.return_value = [
+                        {"chunkId": "other", "documentId": 12, "pageNumber": 2, "content": "Điều kiện của định lý Bayes."}
+                    ]
+                    store.search_sparse.side_effect = lambda **args: [source] if "deadlock" in args["query"] else []
+                    get_ranker.return_value.rerank.return_value = [{"meta": source.copy(), "score": 0.9}]
+                    response = self.client.post(endpoint, json={
+                        "question": question, "spaceId": 4, "documentIds": [12],
+                        "history": history + [{"sender": "user", "text": question}],
+                    })
+                    self.assertEqual(response.status_code, 200)
+                    get_client.return_value.with_options.assert_called_once_with(timeout=2.0, max_retries=0)
+                    rewrite = next(call for call in generate.call_args_list
+                                   if call.kwargs["operation"] == "rag_query_rewrite")
+                    self.assertEqual(json.loads(rewrite.args[2])["history"], history)
+                    self.assertEqual(embed.call_args.args[1], [query])
+                    self.assertEqual(store.search_sparse.call_args.kwargs,
+                                     {"space_id": 4, "query": query,
+                                      "limit": settings.retrieval_sparse_limit, "document_ids": [12]})
+                    request = get_ranker.return_value.rerank.call_args.args[0]
+                    self.assertEqual(request.query, query)
+                    self.assertEqual({item["id"] for item in request.passages}, {"deadlock", "other"})
+                    if endpoint.endswith("/stream"):
+                        self.assertLess(response.text.index('"retrieving"'), response.text.index("event: delta"))
+                        prompt = stream.call_args.args[2]
+                    else:
+                        self.assertEqual(set(response.json()), {"answer", "citations", "usage"})
+                        prompt = next(call.args[2] for call in generate.call_args_list
+                                      if call.kwargs["operation"] == "rag_generation")
+                    self.assertIn(question, prompt)
+                    self.assertIn(source["content"], prompt)
+                    self.assertNotIn("Điều kiện của định lý Bayes.", prompt)
+
+    def test_rewrite_skips_or_falls_back_to_original_question(self):
+        question = "Điều kiện thứ ba nghĩa là gì?"
+        history = [{"sender": "assistant", "text": "Đang học về bế tắc."}]
+        client = Mock()
+        with patch.object(chat_service, "generate") as generate:
+            for standalone, messages in (("Định lý Bayes là gì?", history), (question, [])):
+                self.assertEqual(chat_service.rewrite_retrieval_query(client, "model", standalone, messages, None),
+                                 standalone)
+            generate.assert_not_called()
+            for result in (json.dumps({"query": question}), '{"query": " "}', "{}", TimeoutError(), RuntimeError()):
+                with self.subTest(result=result):
+                    generate.side_effect = [result]
+                    self.assertEqual(chat_service.rewrite_retrieval_query(client, "model", question, history, None),
+                                     question)
+
+    def test_general_chat_and_disabled_retrieval_skip_rewrite(self):
+        payload = {"question": "Cho ví dụ cụ thể hơn đi", "spaceId": 4,
+                   "history": [{"sender": "assistant", "text": "Đang học về bế tắc."}]}
+        with (
+            patch.object(chat_service, "get_client", return_value=Mock()),
+            patch.object(settings, "retrieval_enabled", False),
+            patch.object(chat_service, "rewrite_retrieval_query") as rewrite,
+            patch.object(chat_service, "stream_text", side_effect=lambda *args, **kwargs: iter(["Ví dụ"])),
+        ):
+            for document_ids in ([], [12]):
+                response = self.client.post("/api/chat/stream", json={**payload, "documentIds": document_ids})
+                self.assertIn("event: delta", response.text)
+            rewrite.assert_not_called()
+
     def test_liveness_health_endpoint_is_public_and_lightweight(self):
         response = self.client.get("/health")
         self.assertEqual(response.status_code, 200)

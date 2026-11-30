@@ -69,7 +69,8 @@ def hybrid_retrieve(
     if not settings.retrieval_enabled:
         raise RuntimeError("Chỉ mục OpenAI chưa sẵn sàng. Vui lòng thử lại sau.")
     target_top_k = top_k or settings.retrieval_top_k
-    logger.info(f"[Retrieval Agent] Bắt đầu Two-Stage Hybrid Search cho Space {space_id} (docs: {document_ids}) với câu hỏi: '{query}'")
+    logger.info("[Retrieval Agent] Bắt đầu Two-Stage Hybrid Search cho Space {} (docs: {})",
+                space_id, document_ids)
 
     # 1. Tạo Query Vector
     event("retrieval", mode="hybrid")
