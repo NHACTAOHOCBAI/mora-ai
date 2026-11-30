@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from app.core.execution_trace import execution_trace, event, failure
 from app.schemas.chat import ChatRequest
 from app.services.chat_service import generate_chat_response
+from app.services.document_context import DEFAULT_SCOPE
 from app.services.benchmark_service import ExecuteSample, ScoreSample, execute, score
 
 
@@ -20,7 +21,7 @@ class TraceTests(unittest.TestCase):
         try:
             with patch("app.services.chat_service.MultiAgentOrchestrator") as factory:
                 agent = factory.return_value
-                agent.route_agent.return_value = intent
+                agent.route_agent.return_value = (intent, DEFAULT_SCOPE)
                 agent.retrieval_agent.return_value = [{"text": "first", "pageNumber": 3}, {"text": "second", "pageNumber": 1}]
                 if no_context:
                     agent.retrieval_agent.return_value = []

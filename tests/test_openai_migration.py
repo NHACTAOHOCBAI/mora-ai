@@ -103,7 +103,9 @@ class OpenAiMigrationTests(unittest.TestCase):
             patch.object(chat_service, "get_client", return_value=Mock()),
             patch.object(settings, "retrieval_enabled", False),
             patch.object(chat_service, "rewrite_retrieval_query") as rewrite,
-            patch.object(chat_service.MultiAgentOrchestrator, "route_agent", side_effect=["GENERAL", "RAG"]),
+            patch.object(chat_service.MultiAgentOrchestrator, "route_agent", side_effect=[
+                ("GENERAL", chat_service.DEFAULT_SCOPE), ("RAG", chat_service.DEFAULT_SCOPE),
+            ]),
             patch.object(chat_service.MultiAgentOrchestrator, "general_chat_agent", return_value=("Example", "")),
         ):
             for document_ids, expected_found in (([], True), ([12], False)):
@@ -139,7 +141,8 @@ class OpenAiMigrationTests(unittest.TestCase):
         sdk = Mock()
         sdk.responses.parse.return_value = SimpleNamespace(
             status="completed", output_parsed=chat_service.RouteSchema(
-                intent="GENERAL", reason="greeting", source_required=False, general_reason="social"))
+                intent="GENERAL", reason="greeting", source_required=False, general_reason="social",
+                document_scope=chat_service.DEFAULT_SCOPE))
         sdk.responses.create.return_value = SimpleNamespace(status="completed", output_text="Xin chào bạn!")
         with patch.object(chat_service, "get_client", return_value=sdk):
             response = self.client.post("/api/chat", json={"question": "Chào", "history": []})
@@ -156,7 +159,8 @@ class OpenAiMigrationTests(unittest.TestCase):
         sdk = Mock()
         sdk.responses.parse.return_value = SimpleNamespace(
             status="completed", output_parsed=chat_service.RouteSchema(
-                intent="GENERAL", reason="greeting", source_required=False, general_reason="social"),
+                intent="GENERAL", reason="greeting", source_required=False, general_reason="social",
+                document_scope=chat_service.DEFAULT_SCOPE),
         )
         sdk.responses.create.return_value = SimpleNamespace(
             status="completed", output_text="Hello.", usage={"input_tokens": 10, "output_tokens": 5},

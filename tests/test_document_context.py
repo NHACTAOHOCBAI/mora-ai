@@ -1,0 +1,118 @@
+import json
+import unittest
+from unittest.mock import Mock, patch
+
+from app.schemas.chat import ChatRequest
+from app.services import chat_service, document_context
+from app.services.document_context import DEFAULT_SCOPE, DocumentScope
+
+
+def document_scope(**overrides):
+    return DocumentScope.model_validate({**DEFAULT_SCOPE.model_dump(), **overrides})
+
+
+def page(number, text, doc_id=1, name="He dieu hanh.pdf"):
+    return {"pageNumber": number, "text": text, "documentId": doc_id, "documentName": name}
+
+
+class DocumentContextTests(unittest.TestCase):
+    def run_chat(self, scope, pages, document_ids, *, explicit=False):
+        with (
+            patch.object(chat_service, "get_client", return_value=Mock()),
+            patch.object(chat_service, "generate") as generate,
+            patch.object(chat_service.MultiAgentOrchestrator, "retrieval_agent") as targeted,
+        ):
+            def model(*args, operation):
+                if operation == "chat_router":
+                    return json.dumps({"intent": "RAG", "source_required": True,
+                                       "document_scope": scope.model_dump()})
+                if operation == "rag_generation":
+                    citations = [
+                        {**item, "quote": item["text"]}
+                        for item in pages if item["text"] in args[2]
+                    ]
+                    return json.dumps({"answer": "Supported answer", "citations": citations,
+                                       "hasSufficientInfo": True})
+                return json.dumps({"is_faithful": True, "score": 1, "hallucinations": []})
+
+            generate.side_effect = model
+            response = chat_service.generate_chat_response(ChatRequest(
+                question="Review the requested sources", history=[], document_ids=document_ids,
+                document_scope_explicit=explicit, context=pages,
+            ))
+            targeted.assert_not_called()
+            operations = [call.kwargs["operation"] for call in generate.call_args_list]
+            return response, operations
+
+    def test_overview_uses_pages_in_order_and_keeps_citations_for_start_middle_end(self):
+        pages = [page(20, "End"), page(1, "Start"), page(10, "Middle")]
+        response, _ = self.run_chat(document_scope(mode="overview"), pages, [1])
+        self.assertTrue(response.answerFound)
+        self.assertEqual({item.pageNumber for item in response.citations}, {1, 10, 20})
+        ordered, _ = document_context.select_pages(
+            document_scope(mode="overview"), {1: "He dieu hanh.pdf"}, pages, False,
+        )
+        self.assertEqual([item["pageNumber"] for item in ordered], [1, 10, 20])
+
+    def test_comparison_needs_explicit_scope_or_names(self):
+        pages = [page(1, "Operating systems"), page(1, "SQL databases", 2, "SQL.pdf")]
+        scope = document_scope(mode="overview", extent="multiple")
+        response, operations = self.run_chat(scope, pages, [1, 2])
+        self.assertFalse(response.answerFound)
+        self.assertEqual(operations, ["chat_router"])
+        response, _ = self.run_chat(scope, pages, [1, 2], explicit=True)
+        self.assertTrue(response.answerFound)
+        self.assertEqual({item.documentId for item in response.citations}, {1, 2})
+        scope.documents = ["He dieu hanh.pdf", "SQL.pdf"]
+        response, _ = self.run_chat(scope, pages, [1, 2])
+        self.assertTrue(response.answerFound)
+
+    def test_named_out_of_scope_document_never_reaches_synthesis(self):
+        pages = [page(1, "Allowed"), page(1, "Outside scope", 2, "Other.pdf")]
+        response, operations = self.run_chat(
+            document_scope(mode="overview", documents=["Other.pdf"]), pages, [1],
+        )
+        self.assertFalse(response.answerFound)
+        self.assertEqual(operations, ["chat_router"])
+        self.assertEqual(response.citations, [])
+
+    def test_single_document_overview_asks_for_source_in_multi_document_space(self):
+        pages = [page(1, "First file"), page(1, "Second file", 2, "SQL.pdf")]
+        response, operations = self.run_chat(document_scope(mode="overview"), pages, [1, 2])
+        self.assertFalse(response.answerFound)
+        self.assertIn("chọn hoặc nêu tên", response.answer)
+        self.assertEqual(operations, ["chat_router"])
+
+    def test_exact_document_count_rejects_ambiguous_selection(self):
+        pages = [page(1, str(doc_id), doc_id) for doc_id in (1, 2, 3)]
+        response, operations = self.run_chat(
+            document_scope(mode="overview", extent="multiple", document_count=2),
+            pages, [1, 2, 3], explicit=True,
+        )
+        self.assertFalse(response.answerFound)
+        self.assertIn("đúng 2 tài liệu", response.answer)
+        self.assertEqual(operations, ["chat_router"])
+
+    def test_page_lookup_reads_only_requested_range(self):
+        pages = [page(1, "Start"), page(2, "Middle"), page(3, "End")]
+        response, _ = self.run_chat(document_scope(mode="page", first_page=2, last_page=3), pages, [1])
+        self.assertTrue(response.answerFound)
+        self.assertEqual({item.pageNumber for item in response.citations}, {2, 3})
+        response, operations = self.run_chat(document_scope(mode="page", first_page=4), pages, [1])
+        self.assertFalse(response.answerFound)
+        self.assertEqual(operations, ["chat_router"])
+
+    def test_long_context_verifies_each_group_and_rejects_unavailable_evidence(self):
+        pages = [page(i, marker + " " * 11_000) for i, marker in enumerate(("Start", "Middle", "End"), 1)]
+        with patch.object(document_context, "generate") as generate:
+            generate.side_effect = [
+                json.dumps({"excerpts": [{"pageNumber": i, "quote": marker}, {"pageNumber": i, "quote": "Invented"}]})
+                for i, marker in enumerate(("Start", "Middle", "End"), 1)
+            ]
+            evidence, notice = document_context.prepare_document_context(Mock(), "test", "Summarize", pages)
+            self.assertIsNone(notice)
+            self.assertEqual([(item["pageNumber"], item["text"]) for item in evidence],
+                             [(1, "Start"), (2, "Middle"), (3, "End")])
+            generate.side_effect = None
+            generate.return_value = json.dumps({"excerpts": [{"pageNumber": 1, "quote": "Invented"}]})
+            self.assertEqual(document_context.prepare_document_context(Mock(), "test", "Summarize", pages), ([], None))

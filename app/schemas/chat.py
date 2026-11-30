@@ -25,6 +25,8 @@ class ChatRequest(BaseModel):
     documentId: Optional[int] = None
     document_ids: Optional[List[int]] = None
     documentIds: Optional[List[int]] = None
+    document_scope_explicit: bool = False
+    document_names: dict[int, str] = Field(default_factory=dict)
 
 class Citation(BaseModel):
     pageNumber: int
