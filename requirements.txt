@@ -8,6 +8,8 @@ pydantic-settings==2.15.0
 python-dotenv==1.2.4
 loguru==0.7.3
 pypdf==6.19.0
+pypdfium2==5.11.0
+Pillow==12.3.0
 qdrant-client==1.19.1
 rank-bm25==0.2.2
 flashrank==0.2.10

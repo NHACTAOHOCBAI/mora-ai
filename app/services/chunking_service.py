@@ -28,7 +28,7 @@ def extract_semantic_chunks_from_pages(
 
     header_regex = re.compile(r'^(#{1,6})\s+(.+)$', re.MULTILINE)
     table_regex = re.compile(r'(\|.+\|\n\|[-:\s|]+\|\n(?:\|.+\|\n?)+)', re.MULTILINE)
-    diagram_regex = re.compile(r'(\[MÔ TẢ HÌNH ẢNH TRÊN TRANG \d+\]:[\s\S]+?)(?=\n#{1,6}\s+|\n\[MÔ TẢ HÌNH ẢNH|\Z)', re.MULTILINE)
+    diagram_markers = ("[MÔ TẢ HÌNH ẢNH TRÊN TRANG", "[MÔ TẢ SƠ ĐỒ / HÌNH ẢNH]")
 
     for p in pages:
         page_num = p.get("pageNumber", 1)
@@ -82,7 +82,7 @@ def extract_semantic_chunks_from_pages(
                 continue
 
             # 2. Phát hiện Khối mô tả hình ảnh / Sơ đồ
-            if trimmed.startswith("[MÔ TẢ HÌNH ẢNH TRÊN TRANG"):
+            if trimmed.startswith(diagram_markers):
                 if current_buffer:
                     chunk_text = "\n".join(current_buffer).strip()
                     if chunk_text:
@@ -107,7 +107,7 @@ def extract_semantic_chunks_from_pages(
                 # Thu thập toàn bộ khối mô tả hình ảnh
                 diagram_lines = [line]
                 i += 1
-                while i < len(lines) and not lines[i].strip().startswith("#") and not lines[i].strip().startswith("[MÔ TẢ HÌNH ẢNH TRÊN TRANG"):
+                while i < len(lines) and not lines[i].strip().startswith(("#", *diagram_markers)):
                     diagram_lines.append(lines[i])
                     i += 1
 

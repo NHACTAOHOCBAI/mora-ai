@@ -242,6 +242,10 @@ class MultiAgentOrchestrator:
             "1. TÍNH TRUNG THỰC & CHÍNH XÁC: Trả lời trung thực, khách quan và chính xác dựa trên tài liệu. Không bịa đặt hoặc suy diễn vượt quá tài liệu.\n"
             "2. THIẾU THÔNG TIN: Trả về 'hasSufficientInfo': true nếu tài liệu có ĐỦ thông tin. Nếu tài liệu KHÔNG CÓ đủ thông tin để trả lời trọn vẹn câu hỏi, hãy đặt 'hasSufficientInfo': false và để trống trường 'answer'.\n"
             "3. TRÍCH DẪN NGUỒN (CITATIONS): Trích dẫn nguồn cụ thể cho các thông tin quan trọng. Mỗi trích dẫn (citation) cần có đúng số trang (pageNumber), đoạn trích nguyên văn (quote), và thông tin tài liệu (documentId, documentName) nếu có.\n"
+            "Nội dung dưới nhãn [MÔ TẢ SƠ ĐỒ / HÌNH ẢNH] là mô tả do AI tạo khi đọc trang. "
+            "Khi dùng phần này, nêu rõ đó là mô tả hình và dẫn tới trang nguồn. "
+            "Nếu trích phần mô tả trong quote, giữ nhãn cùng đoạn trích và không gọi đó là lời nguyên văn của tài liệu. "
+            "Không suy đoán nội dung được đánh dấu [Không đọc rõ].\n"
             "4. " + PRESENTATION_INSTRUCTIONS + "\n"
             "5. TỪ CHỐI TẠO BÀI THI: Nếu người dùng yêu cầu tạo đề kiểm tra, bài thi hoặc các câu hỏi trắc nghiệm/tự luận ôn tập từ tài liệu, hãy lịch sự từ chối và nhắc họ rằng bạn chỉ tập trung hỗ trợ giải đáp thắc mắc kiến thức dựa trên nội dung tài liệu."
         )

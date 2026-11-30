@@ -1,7 +1,7 @@
 """Server-owned OpenAI access. Never accept credentials from requests."""
 import hashlib
 
-from openai import OpenAI, OpenAIError
+from openai import APIConnectionError, OpenAI, OpenAIError
 from loguru import logger
 from app.core.config import settings
 from app.core.runtime_config import refresh_runtime_config, RuntimeConfigurationError
@@ -21,6 +21,10 @@ def get_client():
     return OpenAI(api_key=key, timeout=settings.openai_timeout,
                   max_retries=settings.openai_max_retries)
 
+class RetryableGenerationError(RuntimeError):
+    """Transient provider failure or an empty text response."""
+
+
 def generate(client, model, prompt, instructions, schema=None, operation="chat"):
     kwargs = dict(model=model, input=prompt, instructions=instructions, store=False)
     try:
@@ -32,16 +36,22 @@ def generate(client, model, prompt, instructions, schema=None, operation="chat")
             record_usage(response, model, operation)
             return response.output_parsed.model_dump_json()
         response = client.responses.create(**kwargs)
-        if response.status != "completed" or not response.output_text.strip():
+        if response.status != "completed":
             logger.error("OpenAI response chưa hoàn tất hoặc không có nội dung.")
             raise RuntimeError(AI_ERROR)
+        if not (response.output_text or "").strip():
+            raise RetryableGenerationError(AI_ERROR)
         record_usage(response, model, operation)
         return response.output_text
     except OpenAIError as error:
         logger.error("OpenAI request failed: type={}, HTTP={}", type(error).__name__,
                      getattr(error, "status_code", None))
-        safe_error = RuntimeError(AI_ERROR)
-        safe_error.status_code = getattr(error, "status_code", None)
+        status = getattr(error, "status_code", None)
+        retryable = isinstance(error, APIConnectionError) or status in (408, 409, 429) or (
+            isinstance(status, int) and status >= 500
+        )
+        safe_error = (RetryableGenerationError if retryable else RuntimeError)(AI_ERROR)
+        safe_error.status_code = status
         raise safe_error from None
 
 def embed(client, texts, operation="embedding"):

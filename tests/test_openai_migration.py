@@ -1,4 +1,5 @@
 import io
+import base64
 import json
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -7,6 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pypdf
+from PIL import Image
+from pypdf.generic import DecodedStreamObject, NameObject
 from fastapi.testclient import TestClient
 from qdrant_client import QdrantClient
 from qdrant_client.models import VectorParams, Distance
@@ -20,6 +23,7 @@ with patch("qdrant_client.QdrantClient", return_value=memory):
 from app.core.config import settings
 from app.schemas.chunk import SemanticChunk
 from app.services import openai_service, chat_service, parser_service
+from app.services.chunking_service import extract_semantic_chunks_from_pages
 
 
 class OpenAiMigrationTests(unittest.TestCase):
@@ -262,23 +266,98 @@ class OpenAiMigrationTests(unittest.TestCase):
         self.assertEqual(set(paths["/api/chat"]["post"]["responses"]["200"]["content"]),
                          {"application/json"})
 
-    def test_pdf_pages_sent_as_pdf_and_markdown_retained(self):
+    def test_every_pdf_page_is_sent_as_an_image_and_markdown_retained(self):
         writer = pypdf.PdfWriter()
-        writer.add_blank_page(width=300, height=300)
-        writer.add_blank_page(width=300, height=300)
+        # Text, vector diagram with a footer, scan, and blank page.
+        for body in (
+            b"BT /F1 16 Tf 20 400 Td (Full text page) Tj ET",
+            b"20 250 100 100 re S BT /F1 10 Tf 20 20 Td (Copyright) Tj ET",
+        ):
+            page = writer.add_blank_page(width=400, height=500)
+            font = pypdf.generic.DictionaryObject({
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/Type1"),
+                NameObject("/BaseFont"): NameObject("/Helvetica"),
+            })
+            page[NameObject("/Resources")] = pypdf.generic.DictionaryObject({
+                NameObject("/Font"): pypdf.generic.DictionaryObject({NameObject("/F1"): font}),
+            })
+            stream = DecodedStreamObject()
+            stream.set_data(body)
+            page[NameObject("/Contents")] = stream
+        scan = io.BytesIO()
+        with Image.new("RGB", (300, 300), "steelblue") as scan_image:
+            scan_image.save(scan, "PDF")
+        writer.add_page(pypdf.PdfReader(scan).pages[0])
+        writer.add_blank_page(width=2400, height=3000)
         stream = io.BytesIO()
         writer.write(stream)
-        markdown = "# Bảng\n| A | B |\n|---|---|\n| 1 | 2 |\n[MÔ TẢ HÌNH]: Biểu đồ"
+        markdown = "# Bảng\n| A | B |\n|---|---|\n| 1 | 2 |\n[MÔ TẢ SƠ ĐỒ / HÌNH ẢNH]\nBiểu đồ"
         sdk = Mock()
-        sdk.responses.create.return_value = SimpleNamespace(status="completed", output_text=markdown)
-        with patch.object(parser_service, "get_client", return_value=sdk):
+        sdk.with_options.return_value = sdk
+        extracted = ["Full text page", markdown, "Scan content", "[Trang trắng]"]
+        sdk.responses.create.side_effect = [SimpleNamespace(status="completed", output_text=text) for text in extracted]
+        with (
+            patch.object(parser_service, "get_client", return_value=sdk),
+            patch.object(pypdf.PageObject, "extract_text", side_effect=AssertionError("Upload must use images")),
+        ):
             response = self.client.post("/api/parse", files={"file": ("lesson.pdf", stream.getvalue(), "application/pdf")})
         self.assertEqual(response.status_code, 200)
-        self.assertEqual([p["pageNumber"] for p in response.json()["pages"]], [1, 2])
-        self.assertEqual(response.json()["pages"][0]["text"], markdown)
-        content = sdk.responses.create.call_args.kwargs["input"][0]["content"]
-        self.assertEqual(content[0]["type"], "input_file")
-        self.assertTrue(content[0]["file_data"].startswith("data:application/pdf;base64,"))
+        self.assertEqual(response.json()["pages"], [
+            {"pageNumber": n, "text": text} for n, text in enumerate(extracted, 1)
+        ])
+        chunks = extract_semantic_chunks_from_pages(response.json()["pages"], 1, 2, "lesson.pdf")
+        diagrams = [chunk for chunk in chunks if chunk.chunkType == "DIAGRAM"]
+        self.assertEqual([(chunk.pageNumber, chunk.content) for chunk in diagrams],
+                         [(2, "[MÔ TẢ SƠ ĐỒ / HÌNH ẢNH]\nBiểu đồ")])
+        sdk.with_options.assert_called_once_with(timeout=25, max_retries=0)
+        for call in sdk.responses.create.call_args_list:
+            image, = call.kwargs["input"][0]["content"]
+            self.assertEqual(image["type"], "input_image")
+            prefix, png = image["image_url"].split(",", 1)
+            self.assertEqual(prefix, "data:image/png;base64")
+            with Image.open(io.BytesIO(base64.b64decode(png))) as rendered:
+                self.assertEqual(rendered.format, "PNG")
+                self.assertLessEqual(max(rendered.size), 2400)
+
+    def test_failed_middle_page_retries_once_and_returns_no_partial_pages(self):
+        writer = pypdf.PdfWriter()
+        for _ in range(3):
+            writer.add_blank_page(width=180, height=180)
+        stream = io.BytesIO()
+        writer.write(stream)
+        sdk = Mock()
+        sdk.with_options.return_value = sdk
+        sdk.responses.create.side_effect = [
+            SimpleNamespace(status="completed", output_text="First"),
+            SimpleNamespace(status="completed", output_text=" "),
+            openai_service.APIConnectionError(request=Mock()),
+        ]
+        with patch.object(parser_service, "get_client", return_value=sdk):
+            response = self.client.post("/api/parse", files={"file": ("lesson.pdf", stream.getvalue(), "application/pdf")})
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn("pages", response.json())
+        self.assertEqual(sdk.responses.create.call_count, 3)
+        retry_calls = sdk.responses.create.call_args_list[1:]
+        self.assertEqual(retry_calls[0].kwargs["input"], retry_calls[1].kwargs["input"])
+
+    def test_pdf_parse_http_deadline_does_not_wait_for_a_stuck_worker(self):
+        release = Event()
+
+        def stuck_parse(content):
+            release.wait(timeout=5)
+            return [{"pageNumber": 1, "text": "Late response"}]
+
+        with (
+            patch("app.api.v1.endpoints.parse.PARSE_TIMEOUT_SECONDS", 0.05),
+            patch("app.api.v1.endpoints.parse.parse_pdf_images", side_effect=stuck_parse),
+        ):
+            try:
+                response = self.client.post("/api/parse", files={"file": ("lesson.pdf", b"pdf", "application/pdf")})
+            finally:
+                release.set()
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn("pages", response.json())
 
     def test_embedding_failures_never_upsert_partial_index(self):
         from app.api.v1.endpoints import index
@@ -358,7 +437,7 @@ class OpenAiMigrationTests(unittest.TestCase):
             started.set()
             release.wait(timeout=5)
             return [{"pageNumber": 1, "text": "Parsed"}]
-        with patch("app.api.v1.endpoints.parse.parse_pdf_layout_and_diagrams", side_effect=slow_parse), \
+        with patch("app.api.v1.endpoints.parse.parse_pdf_images", side_effect=slow_parse), \
                 TestClient(app) as client, ThreadPoolExecutor(max_workers=2) as pool:
             parse = pool.submit(client.post, "/api/parse", files={"file": ("lesson.pdf", b"pdf", "application/pdf")})
             try:
