@@ -52,6 +52,7 @@ def generate(client, model, prompt, instructions, schema=None, operation="chat")
         )
         safe_error = (RetryableGenerationError if retryable else RuntimeError)(AI_ERROR)
         safe_error.status_code = status
+        safe_error.error_type = type(error).__name__
         raise safe_error from None
 
 def embed(client, texts, operation="embedding"):

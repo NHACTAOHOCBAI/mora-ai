@@ -43,16 +43,17 @@ class OpenAiMigrationTests(unittest.TestCase):
                 self.subTest(question=question),
                 patch.object(settings, "retrieval_enabled", True),
                 patch.object(settings, "retrieval_top_k", 1),
-                patch.object(chat_service, "get_client", return_value=Mock()) as get_client,
+                patch.object(chat_service, "get_client", return_value=Mock()),
                 patch.object(chat_service, "generate") as generate,
                 patch("app.services.retrieval_service.embed", return_value=[[1.0]]) as embed,
                 patch("app.services.retrieval_service.vector_store") as store,
                 patch("app.services.retrieval_service.get_ranker") as get_ranker,
             ):
                 generate.side_effect = lambda *args, operation, **kwargs: json.dumps({
-                    "chat_router": {"intent": "RAG"},
-                    "rag_query_rewrite": {"query": query},
-                    "rag_generation": {"answer": "Câu trả lời", "citations": [], "hasSufficientInfo": True},
+                    "chat_router": {"intent": "RAG", "resolved_query": query},
+                    "rag_generation": {"answer": "Câu trả lời", "hasSufficientInfo": True, "citations": [
+                        {"documentId": 12, "pageNumber": 5, "quote": source["content"]},
+                    ]},
                     "rag_evaluation": {"is_faithful": True, "hallucinations": [], "score": 1},
                 }[operation])
                 store.search_dense.return_value = [
@@ -65,10 +66,9 @@ class OpenAiMigrationTests(unittest.TestCase):
                     "history": history + [{"sender": "user", "text": question}],
                 })
                 self.assertEqual(response.status_code, 200)
-                get_client.return_value.with_options.assert_called_once_with(timeout=2.0, max_retries=0)
-                rewrite = next(call for call in generate.call_args_list
-                               if call.kwargs["operation"] == "rag_query_rewrite")
-                self.assertEqual(json.loads(rewrite.args[2])["history"], history)
+                self.assertEqual([call.kwargs["operation"] for call in generate.call_args_list],
+                                 ["chat_router", "rag_generation", "rag_evaluation"])
+                self.assertIn(history[0]["text"], generate.call_args_list[0].args[2])
                 self.assertEqual(embed.call_args.args[1], [query])
                 self.assertEqual(store.search_sparse.call_args.kwargs,
                                  {"space_id": 4, "query": query,
@@ -85,28 +85,13 @@ class OpenAiMigrationTests(unittest.TestCase):
                 self.assertNotIn("Điều kiện của định lý Bayes.", prompt)
 
 
-    def test_rewrite_skips_or_falls_back_to_original_question(self):
-        question = "Điều kiện thứ ba nghĩa là gì?"
-        history = [{"sender": "assistant", "text": "Đang học về bế tắc."}]
-        client = Mock()
-        with patch.object(chat_service, "generate") as generate:
-            for standalone, messages in (("Định lý Bayes là gì?", history), (question, [])):
-                self.assertEqual(chat_service.rewrite_retrieval_query(client, "model", standalone, messages),
-                                 standalone)
-            generate.assert_not_called()
-            for result in (json.dumps({"query": question}), '{"query": " "}', "{}", TimeoutError(), RuntimeError()):
-                with self.subTest(result=result):
-                    generate.side_effect = [result]
-                    self.assertEqual(chat_service.rewrite_retrieval_query(client, "model", question, history),
-                                     question)
-
-    def test_general_chat_and_disabled_retrieval_skip_rewrite(self):
+    def test_general_chat_and_disabled_retrieval_skip_index(self):
         payload = {"question": "Cho ví dụ cụ thể hơn đi", "spaceId": 4,
                    "history": [{"sender": "assistant", "text": "Deadlock"}]}
         with (
             patch.object(chat_service, "get_client", return_value=Mock()),
             patch.object(settings, "retrieval_enabled", False),
-            patch.object(chat_service, "rewrite_retrieval_query") as rewrite,
+            patch("app.services.retrieval_service.hybrid_retrieve") as retrieve,
             patch.object(chat_service.MultiAgentOrchestrator, "route_agent", side_effect=[
                 ("GENERAL", chat_service.DEFAULT_SCOPE), ("RAG", chat_service.DEFAULT_SCOPE),
             ]),
@@ -117,7 +102,7 @@ class OpenAiMigrationTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.json()["answerFound"], expected_found)
                 self.assertEqual(response.json()["citations"], [])
-            rewrite.assert_not_called()
+            retrieve.assert_not_called()
 
     def test_liveness_health_endpoint_is_public_and_lightweight(self):
         response = self.client.get("/health")
@@ -231,8 +216,8 @@ class OpenAiMigrationTests(unittest.TestCase):
                             "hasSufficientInfo": True}),
                 json.dumps({"is_faithful": True, "hallucinations": [], "score": 1.0})
             ]
-            response = self.client.post("/api/chat", json={"question": "Hỏi", "history": [],
-                "context": [{"pageNumber": 2, "text": "Nguồn", "documentId": 7}]})
+            response = self.client.post("/api/chat", json={"question": "Nguồn", "history": [],
+                "context": [{"pageNumber": 2, "text": "Nguồn", "documentId": 7, "documentName": "Bài học"}]})
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json()["citations"], [citation])
             self.assertNotIn("promptSent", response.json())
@@ -409,15 +394,85 @@ class OpenAiMigrationTests(unittest.TestCase):
         with patch.object(settings, "retrieval_enabled", False), self.assertRaises(RuntimeError):
             hybrid_retrieve("question", 1, Mock())
 
-    def test_chat_uses_saved_pages_while_vector_migration_is_disabled(self):
-        context = [{"pageNumber": 2, "text": "Saved lesson", "documentId": 7}]
-        with patch.object(settings, "retrieval_enabled", False), \
-                patch.object(chat_service, "get_client", return_value=Mock()), \
-                patch("app.services.retrieval_service.hybrid_retrieve") as retrieve:
-            result = chat_service.MultiAgentOrchestrator().retrieval_agent(
-                "question", space_id=1, raw_context=context, document_ids=[7])
-        self.assertEqual(result, context)
+    def test_missing_or_invalid_plan_uses_saved_pages_when_index_disabled_or_empty(self):
+        source = {"pageNumber": 2, "text": "Saved lesson", "documentId": 7}
+        citation = {"pageNumber": 2, "quote": source["text"], "documentId": 7}
+        cases = [(False, None), (True, {"tasks": []}), (True, {"tasks": [{"action": "invalid"}]})]
+        for enabled, plan in cases:
+            with (
+                self.subTest(enabled=enabled, plan=plan),
+                patch.object(settings, "retrieval_enabled", enabled),
+                patch.object(chat_service, "get_client", return_value=Mock()),
+                patch("app.services.retrieval_service.hybrid_retrieve", return_value=[]) as retrieve,
+                patch.object(chat_service, "generate") as generate,
+            ):
+                generate.side_effect = [
+                    json.dumps({"intent": "RAG", "evidence_plan": plan}),
+                    json.dumps({"answer": "Saved lesson", "citations": [citation], "hasSufficientInfo": True}),
+                    json.dumps({"is_faithful": True, "hallucinations": [], "score": 1}),
+                ]
+                response = self.client.post("/api/chat", json={
+                    "question": "Saved lesson", "spaceId": 1, "documentIds": [7], "history": [],
+                    "context": [source, {**source, "documentId": 8}],
+                })
+                self.assertEqual(response.status_code, 200)
+                self.assertTrue(response.json()["answerFound"])
+                self.assertEqual([row["documentId"] for row in response.json()["citations"]], [7])
+                self.assertEqual(retrieve.call_count, int(enabled))
+                if enabled:
+                    self.assertEqual(retrieve.call_args.kwargs["document_ids"], [7])
+
+    def test_missing_plan_does_not_mask_index_errors_with_saved_pages(self):
+        with (
+            patch.object(settings, "retrieval_enabled", True),
+            patch.object(chat_service, "get_client", return_value=Mock()),
+            patch.object(chat_service, "generate", return_value='{"intent": "RAG"}') as generate,
+            patch("app.services.retrieval_service.hybrid_retrieve", side_effect=TimeoutError),
+        ):
+            response = self.client.post("/api/chat", json={
+                "question": "Saved lesson", "spaceId": 1, "documentIds": [7], "history": [],
+                "context": [{"pageNumber": 2, "text": "Saved lesson", "documentId": 7}],
+            })
+        self.assertEqual(response.status_code, 503)
+        generate.assert_called_once()
+
+    def test_missing_plan_rejects_quotes_from_the_wrong_page(self):
+        with (
+            patch.object(chat_service, "get_client", return_value=Mock()),
+            patch.object(chat_service, "generate") as generate,
+        ):
+            bad_answer = json.dumps({
+                "answer": "Saved lesson", "hasSufficientInfo": True,
+                "citations": [{"documentId": 7, "pageNumber": 3, "quote": "Saved lesson"}],
+            })
+            generate.side_effect = [json.dumps({"intent": "RAG"}), bad_answer, bad_answer]
+            response = self.client.post("/api/chat", json={
+                "question": "Saved lesson", "documentIds": [7], "history": [],
+                "context": [{"pageNumber": 2, "text": "Saved lesson", "documentId": 7}],
+            })
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()["answerFound"])
+        self.assertEqual(response.json()["citations"], [])
+        self.assertEqual([call.kwargs["operation"] for call in generate.call_args_list],
+                         ["chat_router", "rag_generation", "rag_generation"])
+
+    def test_missing_plan_can_ask_about_an_ambiguous_subject(self):
+        notice = "Bạn muốn hỏi về khái niệm nào?"
+        with (
+            patch.object(chat_service, "get_client", return_value=Mock()),
+            patch.object(chat_service, "generate", return_value=json.dumps({
+                "intent": "RAG", "subject_clarification": notice,
+            })) as generate,
+            patch.object(chat_service.MultiAgentOrchestrator, "retrieval_agent") as retrieve,
+        ):
+            response = self.client.post("/api/chat", json={
+                "question": "Nó là gì?", "documentIds": [7], "history": [],
+            })
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()["answerFound"])
+        self.assertEqual(response.json()["answer"], notice)
         retrieve.assert_not_called()
+        generate.assert_called_once()
 
     def test_empty_allowed_document_list_never_searches_stale_vectors(self):
         with patch.object(settings, "retrieval_enabled", True), \

@@ -22,15 +22,23 @@ class TraceTests(unittest.TestCase):
             with patch("app.services.chat_service.MultiAgentOrchestrator") as factory:
                 agent = factory.return_value
                 agent.route_agent.return_value = (intent, DEFAULT_SCOPE)
-                agent.retrieval_agent.return_value = [{"text": "first", "pageNumber": 3}, {"text": "second", "pageNumber": 1}]
+                agent.retrieval_agent.return_value = [
+                    {"text": "first", "pageNumber": 3, "documentId": 1, "documentName": "Lesson"},
+                    {"text": "second", "pageNumber": 1, "documentId": 1, "documentName": "Lesson"},
+                ]
                 if no_context:
                     agent.retrieval_agent.return_value = []
-                agent.synthesis_agent.return_value = {"answer": "answer", "citations": [], "hasSufficientInfo": sufficient}
-                agent.evaluator_agent.return_value = (False, None) if unavailable else (faithful, 1 if faithful else 0)
+                agent.synthesis_agent.return_value = {
+                    "answer": "answer", "hasSufficientInfo": sufficient,
+                    "citations": [{"documentId": 1, "pageNumber": 3, "quote": "first"}],
+                }
+                agent.evaluator_agent.return_value = (False, None) if unavailable else (faithful, 0.9)
                 if verdicts is not None:
                     agent.evaluator_agent.side_effect = verdicts
                 agent.general_chat_agent.return_value = ("general", "prompt")
-                response = generate_chat_response(ChatRequest(question="question", history=[], request_id=request_id))
+                response = generate_chat_response(ChatRequest(
+                    question="question", history=[], request_id=request_id, space_id=1, document_ids=[1],
+                ))
                 return trace, response, agent
         finally:
             execution_trace.reset(token)

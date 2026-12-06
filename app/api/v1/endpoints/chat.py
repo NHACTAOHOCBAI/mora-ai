@@ -1,4 +1,6 @@
-from fastapi import APIRouter, HTTPException
+import hmac
+
+from fastapi import APIRouter, Header, HTTPException
 from openai import OpenAI, OpenAIError
 from app.schemas.chat import ChatRequest, ChatResponse, ChatSummarizeRequest, ChatSummarizeResponse
 from app.services.chat_service import generate_chat_response, generate_chat_summary
@@ -6,6 +8,7 @@ from app.services.openai_service import AI_ERROR, AI_CONFIGURATION_ERROR, get_cl
 from app.core.config import settings
 from app.core.runtime_config import RuntimeConfigurationError
 from app.core.usage_tracking import collect_usage
+from app.core.chat_trace import capture_chat_trace, trace_branch, trace_step
 
 router = APIRouter()
 
@@ -47,10 +50,21 @@ def validate_runtime_configuration():
     return {"valid": all(check["valid"] for check in checks), "checks": checks}
 
 @router.post("/chat", response_model=ChatResponse)
-def chat_endpoint(request: ChatRequest):
+def chat_endpoint(request: ChatRequest, x_ai_service_key: str | None = Header(default=None)):
     try:
-        with collect_usage() as usage:
-            response = generate_chat_response(request)
+        key = (settings.ai_service_internal_key or "").strip()
+        trace_enabled = bool(request.trace_enabled and key and isinstance(x_ai_service_key, str)
+                             and hmac.compare_digest(key.encode(), x_ai_service_key.encode()))
+        with capture_chat_trace(request.request_id, trace_enabled), collect_usage() as usage:
+            trace_branch("dispatch", "pipeline")
+            try:
+                with trace_step("pipeline", question=request.question[:1000]) as trace:
+                    response = generate_chat_response(request)
+                    trace.output(answerFound=response.answerFound, answer=response.answer[:1000],
+                                 citationCount=len(response.citations))
+            except Exception:
+                trace_branch("pipeline", "result", reason="python_request_failed")
+                raise
             response.usage = usage
             return response
     except RuntimeConfigurationError:

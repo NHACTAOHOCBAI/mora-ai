@@ -15,6 +15,7 @@ class ChatHistoryItem(BaseModel):
 
 class ChatRequest(BaseModel):
     request_id: UUID | None = None
+    trace_enabled: bool = False
     question: str
     context: Optional[List[ChatContextItem]] = []
     history: List[ChatHistoryItem]
