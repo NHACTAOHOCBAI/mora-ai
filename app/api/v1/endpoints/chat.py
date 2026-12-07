@@ -1,3 +1,6 @@
+from time import perf_counter
+from uuid import uuid4
+
 from fastapi import APIRouter, HTTPException
 from openai import OpenAI, OpenAIError
 from app.schemas.chat import ChatRequest, ChatResponse, ChatSummarizeRequest, ChatSummarizeResponse
@@ -6,6 +9,7 @@ from app.services.openai_service import AI_ERROR, AI_CONFIGURATION_ERROR, get_cl
 from app.core.config import settings
 from app.core.runtime_config import RuntimeConfigurationError
 from app.core.usage_tracking import collect_usage
+from app.core.chat_logging import ChatLog, active_chat_log
 
 router = APIRouter()
 
@@ -48,15 +52,24 @@ def validate_runtime_configuration():
 
 @router.post("/chat", response_model=ChatResponse)
 def chat_endpoint(request: ChatRequest):
+    chat_log = ChatLog(str(request.request_id or uuid4()), perf_counter())
+    token = active_chat_log.set(chat_log)
     try:
+        chat_log.emit("started")
         with collect_usage() as usage:
             response = generate_chat_response(request)
             response.usage = usage
             return response
-    except RuntimeConfigurationError:
-        raise HTTPException(status_code=503, detail=AI_CONFIGURATION_ERROR) from None
-    except Exception:
-        raise HTTPException(status_code=503, detail=AI_ERROR) from None
+    except Exception as error:
+        chat_log.emit(
+            "completed", "ERROR", outcome="error", stage=chat_log.stage,
+            error_type=type(error).__name__, attempts=chat_log.attempts,
+            elapsed_ms=chat_log.elapsed_ms(),
+        )
+        detail = AI_CONFIGURATION_ERROR if isinstance(error, RuntimeConfigurationError) else AI_ERROR
+        raise HTTPException(status_code=503, detail=detail) from None
+    finally:
+        active_chat_log.reset(token)
 
 @router.post("/chat/summarize", response_model=ChatSummarizeResponse)
 def chat_summarize_endpoint(request: ChatSummarizeRequest):
