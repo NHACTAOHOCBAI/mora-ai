@@ -75,6 +75,7 @@ def rewrite_retrieval_query(client, model, question, history):
     started = time.perf_counter()
     query = question
     status = "skipped"
+    reason = "standalone_or_no_history"
     recent = history or []
     if recent and recent[-1]["sender"] == "user" and recent[-1]["text"].strip() == question.strip():
         recent = recent[:-1]
@@ -89,6 +90,7 @@ def rewrite_retrieval_query(client, model, question, history):
             "Return the original question if it is standalone or any reference is ambiguous."
         )
         status = "fallback"
+        reason = "unchanged_or_ambiguous"
         try:
             result = generate(
                 client.with_options(timeout=2.0, max_retries=0), model,
@@ -99,12 +101,15 @@ def rewrite_retrieval_query(client, model, question, history):
             if rewritten and rewritten != question.strip():
                 query = rewritten
                 status = "rewritten"
+                reason = "resolved_from_history"
         except Exception as error:
+            reason = type(error).__name__
             failure("rag_query_rewrite", error)
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
     event("retrieval", queryRewrite=status, queryRewriteMs=elapsed_ms)
     if chat_log := active_chat_log.get():
-        chat_log.emit("query_rewrite", status=status, elapsed_ms=elapsed_ms)
+        chat_log.emit("query_rewrite", stage="normalization", outcome=status, reason=reason, step_ms=elapsed_ms,
+                      **chat_log.previews(normalized_question=query))
     return query
 
 
@@ -201,7 +206,7 @@ class MultiAgentOrchestrator:
                             "sectionPath": c.get("sectionPath", "")
                         })
                     if chat_log:
-                        chat_log.emit("context", source="hybrid", context_count=len(mapped_context))
+                        chat_log.emit("context", source="hybrid", context_count=len(mapped_context), unit="chunks")
                     return mapped_context
             except Exception as error:
                 failure("retrieval", error)
@@ -209,7 +214,7 @@ class MultiAgentOrchestrator:
 
         event("retrieval", contextSource="raw_context")
         if chat_log:
-            chat_log.emit("context", source="raw_context", context_count=len(raw_context or []))
+            chat_log.emit("context", source="raw_context", context_count=len(raw_context or []), unit="pages")
         return raw_context or []
 
     def general_chat_agent(self, question: str, chat_summary: str, history: List[dict]) -> Tuple[str, str]:
@@ -331,7 +336,8 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
     intent, scope = orchestrator.route_agent(request.question, request.chat_summary or "", history, catalog)
     t_router = time.perf_counter() - t_router_start
     if chat_log:
-        chat_log.emit("routed", intent=intent, mode=scope.mode if intent == "RAG" else "none")
+        chat_log.emit("routed", intent=intent, mode=scope.mode if intent == "RAG" else "GENERAL",
+                      stage="router", step_ms=round(t_router * 1000, 2))
     
     answer = ""
     citations = []
@@ -350,7 +356,7 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
     if intent == "RAG":
         if chat_log:
             chat_log.stage = "retrieval"
-        report_progress(request.request_id, "retrieving")
+        report_progress(request.progress_id or request.request_id, "retrieving")
         t_retrieval_start = time.perf_counter()
         if scope.mode == "targeted":
             filtered_context = orchestrator.retrieval_agent(
@@ -367,7 +373,7 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                 context_source = "ordered_pages" if filtered_context is pages else "page_excerpts"
                 event("retrieval", contextSource=context_source)
             if chat_log:
-                chat_log.emit("context", source=context_source, context_count=len(filtered_context))
+                chat_log.emit("context", source=context_source, context_count=len(filtered_context), unit="pages")
         t_retrieval = time.perf_counter() - t_retrieval_start
         
         if not filtered_context:
@@ -379,9 +385,9 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                 if chat_log:
                     chat_log.stage = "synthesis"
                     chat_log.attempts = attempts_count
-                    chat_log.emit("synthesis", attempt=attempts_count)
+                    chat_log.emit("synthesis", outcome="started", attempt=attempts_count)
                 
-                report_progress(request.request_id, "writing" if attempt == 0 else "rewriting")
+                report_progress(request.progress_id or request.request_id, "writing" if attempt == 0 else "rewriting")
                 t_synth_start = time.perf_counter()
                 rag_result = orchestrator.synthesis_agent(request.question, filtered_context, request.chat_summary or "", history)
                 t_synth = time.perf_counter() - t_synth_start
@@ -408,14 +414,14 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                         )
                     if not citations_passed:
                         if chat_log and attempts_count < max_retries:
-                            chat_log.emit("retry", reason="citation_coverage")
+                            chat_log.emit("retry", outcome="scheduled", reason="citation_coverage")
                         qc_status = "failed"
                         continue
                 
                 # Evaluator Agent kiểm QC câu trả lời
                 if chat_log:
                     chat_log.stage = "evaluator"
-                report_progress(request.request_id, "checking")
+                report_progress(request.progress_id or request.request_id, "checking")
                 t_eval_start = time.perf_counter()
                 is_faithful, score = orchestrator.evaluator_agent(answer, filtered_context)
                 t_eval = time.perf_counter() - t_eval_start
@@ -427,7 +433,7 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                 evaluation_passed = is_faithful or score >= 0.7
                 if chat_log:
                     chat_log.emit("evaluated", attempt=attempts_count, score=score,
-                                  result="passed" if evaluation_passed else "rejected")
+                                  outcome="passed" if evaluation_passed else "rejected", step_ms=round(t_eval * 1000, 2))
                 if evaluation_passed:
                     qc_status = "passed"
                     is_rag_success = True
@@ -435,12 +441,14 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                 else:
                     qc_status = "failed"
                     if chat_log and attempts_count < max_retries:
-                        chat_log.emit("retry", reason="evaluator")
+                        chat_log.emit("retry", outcome="scheduled", reason="evaluator")
 
     if intent == "GENERAL":
         if chat_log:
             chat_log.stage = "general"
-        report_progress(request.request_id, "writing")
+            chat_log.attempts = 1
+            chat_log.emit("synthesis", outcome="started", attempt=1)
+        report_progress(request.progress_id or request.request_id, "writing")
         t_synth_start = time.perf_counter()
         answer, _ = orchestrator.general_chat_agent(request.question, request.chat_summary or "", history)
         t_synthesis_total += time.perf_counter() - t_synth_start
@@ -499,11 +507,13 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
     )
     if chat_log:
         outcome = "answered" if response.answerFound else (
-            "scope_needed" if scope_notice else "insufficient_evidence"
+            "clarify" if scope_notice else "insufficient_evidence"
         )
         chat_log.emit("completed", outcome=outcome, reason=insufficient_reason or "none",
-                      attempts=attempts_count, citations=len(response.citations),
-                      elapsed_ms=chat_log.elapsed_ms())
+                      stage="response", attempts=chat_log.attempts, citations=len(response.citations),
+                      router_ms=round(t_router * 1000, 2), retrieval_ms=round(t_retrieval * 1000, 2),
+                      synthesis_ms=round(t_synthesis_total * 1000, 2), evaluator_ms=round(t_eval_total * 1000, 2),
+                      **chat_log.previews(answer=response.answer))
     return response
 
 def generate_chat_summary(request: ChatSummarizeRequest) -> ChatSummarizeResponse:

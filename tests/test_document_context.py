@@ -43,7 +43,8 @@ class DocumentContextTests(unittest.TestCase):
             generate.side_effect = model
             response = chat_service.generate_chat_response(ChatRequest(
                 question="Review the requested sources", history=[], document_ids=document_ids,
-                document_scope_explicit=explicit, context=pages, use_document_page_api=True,
+                document_scope_explicit=explicit, use_document_page_api=True,
+                document_names={item["documentId"]: item["documentName"] for item in pages},
             ))
             targeted.assert_not_called()
             operations = [call.kwargs["operation"] for call in generate.call_args_list]
@@ -179,6 +180,87 @@ class PipelineContractTests(unittest.TestCase):
             self.assertFalse(response.answerFound)
             agent.synthesis_agent.assert_not_called()
             agent.evaluator_agent.assert_not_called()
+
+    def test_summary_only_rewrite_and_trace_privacy(self):
+        from app.core.execution_trace import execution_trace
+        trace = {}
+        token = execution_trace.set(trace)
+        try:
+            with (
+                patch.object(chat_service, "generate", return_value='{"query":"deadlock"}') as generate,
+                patch.object(chat_service.settings, "chat_trace_include_questions", False),
+            ):
+                result = chat_service.rewrite_retrieval_query(
+                    Mock(), "model", "Explain it", [], "Discussion about deadlocks",
+                )
+                self.assertEqual(result.query, "deadlock")
+                self.assertEqual(result.original, "Explain it")
+                self.assertEqual(json.loads(generate.call_args.args[2])["summary"], "Discussion about deadlocks")
+                self.assertEqual(trace["normalization"]["status"], "rewritten")
+                self.assertNotIn("original", trace["normalization"])
+                self.assertNotIn("normalized", trace["normalization"])
+        finally:
+            execution_trace.reset(token)
+
+    def test_targeted_comparison_retries_when_one_document_is_uncited(self):
+        sources = [page(1, "First"), page(1, "Second", 2, "Second.pdf")]
+        scope = document_scope(extent="multiple")
+        request = ChatRequest(question="Compare these files", history=[], document_ids=[1, 2],
+                              document_scope_explicit=True, use_document_page_api=True)
+        for repaired in (True, False):
+            with (
+                self.subTest(repaired=repaired),
+                patch.object(chat_service, "get_client"),
+                patch.object(chat_service.MultiAgentOrchestrator, "route_agent", return_value=("RAG", scope)),
+                patch.object(chat_service.MultiAgentOrchestrator, "retrieval_agent", return_value=sources),
+                patch.object(chat_service.MultiAgentOrchestrator, "fetch_pages") as fetch,
+                patch.object(chat_service.MultiAgentOrchestrator, "evaluator_agent", return_value=(True, 1.0)) as evaluate,
+                patch.object(chat_service.MultiAgentOrchestrator, "synthesis_agent") as synthesize,
+            ):
+                first, second = ({**item, "quote": item["text"]} for item in sources)
+                synthesize.side_effect = [
+                    {"answer": "Comparison", "citations": [first]},
+                    {"answer": "Comparison", "citations": [first, second] if repaired else [first]},
+                ]
+                response = chat_service.generate_chat_response(request)
+                self.assertEqual(response.answerFound, repaired)
+                self.assertEqual(len(response.citations), 2 if repaired else 0)
+                self.assertEqual(synthesize.call_count, 2)
+                self.assertIs(synthesize.call_args_list[0].args[1], synthesize.call_args_list[1].args[1])
+                self.assertIn("[2]", synthesize.call_args.kwargs["validation_reason"])
+                self.assertEqual(evaluate.call_count, int(repaired))
+                fetch.assert_not_called()
+
+    def test_unavailable_hybrid_retrieval_is_a_processing_error(self):
+        request = ChatRequest(question="Find a detail", history=[], space_id=1, document_ids=[1],
+                              use_document_page_api=True)
+        with (
+            patch.object(chat_service, "get_client"),
+            patch.object(chat_service.settings, "retrieval_enabled", False),
+            patch.object(chat_service.MultiAgentOrchestrator, "route_agent", return_value=(
+                "RAG", document_scope(),
+            )),
+            patch.object(chat_service.MultiAgentOrchestrator, "synthesis_agent") as synthesize,
+            self.assertRaises(RuntimeError),
+        ):
+            chat_service.generate_chat_response(request)
+        synthesize.assert_not_called()
+
+    def test_invalid_page_plan_clarifies_before_fetching(self):
+        request = ChatRequest(question="Explain page range", history=[], document_ids=[1],
+                              use_document_page_api=True)
+        for first, last in ((0, 2), (5, 2), (None, 2)):
+            with (
+                self.subTest(first=first, last=last),
+                patch.object(chat_service, "get_client"),
+                patch.object(chat_service.MultiAgentOrchestrator, "route_agent", return_value=(
+                    "RAG", document_scope(mode="page", first_page=first, last_page=last),
+                )),
+                patch.object(chat_service.MultiAgentOrchestrator, "fetch_pages") as fetch,
+            ):
+                response = chat_service.generate_chat_response(request)
+                self.assertFalse(response.answerFound)
+                fetch.assert_not_called()
 
     def test_rollback_uses_legacy_pipeline(self):
         from app.services import legacy_chat_service

@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     backend_url: str = "http://localhost:8080"
     ai_service_internal_key: Optional[str] = None
     chat_page_fetch_timeout: float = 20.0
+    chat_trace_include_questions: bool = False
     chat_query_rewrite_timeout: float = 2.0
     runtime_model_prices: dict[str, dict[str, float]] = Field(default_factory=dict, exclude=True)
     retrieval_enabled: bool = False

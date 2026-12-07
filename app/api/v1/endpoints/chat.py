@@ -52,10 +52,16 @@ def validate_runtime_configuration():
 
 @router.post("/chat", response_model=ChatResponse)
 def chat_endpoint(request: ChatRequest):
-    chat_log = ChatLog(str(request.request_id or uuid4()), perf_counter())
+    chat_log = ChatLog(
+        str(request.request_id or uuid4()), perf_counter(),
+        space_id=request.space_id or request.spaceId,
+        attempt_id=str(request.progress_id) if request.progress_id else None,
+        pipeline="metadata" if request.use_document_page_api else "legacy",
+        include_content=settings.chat_trace_include_questions,
+    )
     token = active_chat_log.set(chat_log)
     try:
-        chat_log.emit("started")
+        chat_log.emit("started", outcome="started", **chat_log.previews(question=request.question))
         with collect_usage() as usage:
             response = generate_chat_response(request)
             response.usage = usage
