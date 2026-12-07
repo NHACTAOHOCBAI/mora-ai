@@ -1,6 +1,8 @@
 import json
 import re
 import time
+import urllib.error
+import urllib.request
 from typing import List, Literal, Tuple, Optional, get_args
 from pydantic import BaseModel
 from loguru import logger
@@ -10,7 +12,7 @@ from app.core.config import settings
 from app.core.chat_logging import active_chat_log
 from app.core.chat_progress import report_progress
 from app.services.document_context import (
-    DEFAULT_SCOPE, DocumentScope, authorized_catalog, prepare_document_context, select_pages, verified_citations,
+    DEFAULT_SCOPE, DocumentScope, authorized_catalog, select_pages, verified_citations,
 )
 from app.core.execution_trace import event, failure, execution_trace
 from app.schemas.chat import ChatRequest, ChatResponse, Citation, ChatSummarizeRequest, ChatSummarizeResponse
@@ -62,6 +64,24 @@ class RetrievalQuerySchema(BaseModel):
     query: str
 
 
+class PlanSchema(BaseModel):
+    """The explicit, validated retrieval plan used by the new chat contract."""
+    mode: Literal["GENERAL", "CLARIFY", "TARGETED", "OVERVIEW", "PAGE_RANGE"]
+    document_ids: List[int] = []
+    first_page: int | None = None
+    last_page: int | None = None
+    reason: str = ""
+
+
+def _plan_from_route(intent: str, scope: DocumentScope) -> PlanSchema:
+    """Keep routing output as an auditable plan rather than implicit branch state."""
+    if intent == "GENERAL":
+        return PlanSchema(mode="GENERAL", reason="router_general")
+    modes = {"targeted": "TARGETED", "overview": "OVERVIEW", "page": "PAGE_RANGE"}
+    return PlanSchema(mode=modes[scope.mode], first_page=scope.first_page,
+                      last_page=scope.last_page, reason="router_rag")
+
+
 FOLLOW_UP_PATTERN = re.compile(
     r"\b(?:nó|chúng|điều đó|cái đó|phần trên|ở trên|vừa nêu|"
     r"(?:điều kiện|điều|ý|mục|bước|phần)\s+thứ\s+(?:nhất|hai|ba|tư|bốn|năm|sáu|bảy|tám|chín|mười|\d+)|"
@@ -91,7 +111,7 @@ def rewrite_retrieval_query(client, model, question, history):
         status = "fallback"
         try:
             result = generate(
-                client.with_options(timeout=2.0, max_retries=0), model,
+                client.with_options(timeout=settings.chat_query_rewrite_timeout, max_retries=0), model,
                 json.dumps({"question": question, "history": recent}, ensure_ascii=False),
                 instructions, RetrievalQuerySchema, operation="rag_query_rewrite",
             )
@@ -106,6 +126,31 @@ def rewrite_retrieval_query(client, model, question, history):
     if chat_log := active_chat_log.get():
         chat_log.emit("query_rewrite", status=status, elapsed_ms=elapsed_ms)
     return query
+
+
+def _planned_document_ids(scope: DocumentScope, catalog: dict[int, str], explicit: bool) -> tuple[list[int], str | None]:
+    """Validate the model's document selection before it can reach retrieval/page access."""
+    if not catalog:
+        return [], None
+    selected = list(catalog)
+    if scope.documents:
+        selected = []
+        for name in scope.documents:
+            matches = [doc_id for doc_id, title in catalog.items()
+                       if title and title.strip().casefold() == name.strip().casefold()]
+            if len(matches) != 1:
+                return [], "Bạn chọn hoặc nêu tên tài liệu muốn mình đọc nhé."
+            selected.append(matches[0])
+    if scope.extent == "single" and len(selected) != 1:
+        return [], "Bạn chọn hoặc nêu tên tài liệu muốn mình đọc nhé."
+    if scope.extent == "multiple" and (len(selected) < 2 or not (scope.documents or explicit)):
+        return [], "Bạn chọn hoặc nêu tên ít nhất hai tài liệu cần đối chiếu nhé."
+    if scope.document_count is not None and len(selected) != scope.document_count:
+        return [], f"Bạn chọn hoặc nêu tên đúng {scope.document_count} tài liệu muốn mình đọc nhé."
+    if scope.mode == "page" and (scope.first_page is None or scope.first_page < 1 or
+                                   (scope.last_page is not None and scope.last_page < scope.first_page)):
+        return [], "Bạn cho mình biết số trang hoặc khoảng trang muốn đọc nhé."
+    return list(dict.fromkeys(selected)), None
 
 
 class MultiAgentOrchestrator:
@@ -181,9 +226,8 @@ class MultiAgentOrchestrator:
         if space_id and settings.retrieval_enabled and document_ids != []:
             try:
                 from app.services.retrieval_service import hybrid_retrieve
-                query = rewrite_retrieval_query(self.client, self.chat_model, question, history)
                 retrieved_chunks = hybrid_retrieve(
-                    query=query,
+                    query=question,
                     space_id=space_id,
                     openai_client=self.client,
                     document_ids=document_ids,
@@ -192,7 +236,9 @@ class MultiAgentOrchestrator:
                     event("retrieval", contextSource="hybrid")
                     mapped_context = []
                     for c in retrieved_chunks:
-                        content_text = c.get("enrichedContent") or c.get("content") or ""
+                        if c.get("documentId") not in document_ids:
+                            raise ValueError("retrieval returned a document outside scope")
+                        content_text = c.get("content") or ""
                         mapped_context.append({
                             "pageNumber": c.get("pageNumber", 1),
                             "text": content_text,
@@ -203,14 +249,81 @@ class MultiAgentOrchestrator:
                     if chat_log:
                         chat_log.emit("context", source="hybrid", context_count=len(mapped_context))
                     return mapped_context
+                event("retrieval", contextSource="hybrid", reason="NO_RETRIEVAL_RESULT")
+                return []
             except Exception as error:
                 failure("retrieval", error)
                 raise RuntimeError(AI_ERROR) from None
 
-        event("retrieval", contextSource="raw_context")
-        if chat_log:
-            chat_log.emit("context", source="raw_context", context_count=len(raw_context or []))
-        return raw_context or []
+        if document_ids == []:
+            return []
+        raise RuntimeError(AI_ERROR)
+
+    def fetch_pages(self, request: ChatRequest, document_ids: list[int], first_page: int | None = None,
+                    last_page: int | None = None) -> list[dict]:
+        """Fetch only pages authorized by Spring; page text never travels in the new chat request."""
+        if not request.use_document_page_api:
+            pages = [item for item in (request.context or []) if item.documentId in document_ids]
+            return [{"pageNumber": p.pageNumber, "text": p.text, "documentName": p.documentName,
+                     "documentId": p.documentId, "sectionPath": p.sectionPath} for p in pages
+                    if first_page is None or first_page <= p.pageNumber <= (last_page or first_page)]
+        if not request.page_access_token or not request.space_id and not request.spaceId:
+            raise RuntimeError(AI_ERROR)
+        body = json.dumps({"token": request.page_access_token, "documentIds": document_ids,
+                           "requestId": str(request.request_id or ""), "firstPage": first_page,
+                           "lastPage": last_page}).encode("utf-8")
+        req = urllib.request.Request(
+            settings.backend_url.rstrip("/") + "/api/internal/chat-pages", body,
+            headers={"Content-Type": "application/json", "X-AI-Service-Key": settings.ai_service_internal_key or ""},
+            method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=settings.chat_page_fetch_timeout) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            pages = payload.get("pages", [])
+            if not isinstance(pages, list):
+                raise ValueError("invalid page response")
+            # Treat the internal endpoint as a capability boundary, not as an
+            # additional source of authority.  A malformed (or unexpectedly
+            # broad) response must never become prompt context.
+            allowed = set(document_ids)
+            normalized = []
+            for page in pages:
+                if not isinstance(page, dict):
+                    raise ValueError("invalid page item")
+                document_id = page.get("documentId")
+                page_number = page.get("pageNumber")
+                text = page.get("text")
+                if (not isinstance(document_id, int) or document_id not in allowed or
+                        not isinstance(page_number, int) or page_number < 1 or
+                        not isinstance(text, str)):
+                    raise ValueError("invalid page scope")
+                if first_page is not None and not (first_page <= page_number <= (last_page or first_page)):
+                    raise ValueError("page outside requested range")
+                normalized.append({
+                    "documentId": document_id,
+                    "documentName": page.get("documentName") if isinstance(page.get("documentName"), str) else "",
+                    "pageNumber": page_number,
+                    "text": text,
+                    "sectionPath": "",
+                })
+            # The prompt order is part of the contract: request order first,
+            # then physical page order.  Do not trust incidental HTTP order.
+            order = {document_id: index for index, document_id in enumerate(document_ids)}
+            normalized.sort(key=lambda item: (order[item["documentId"]], item["pageNumber"]))
+            seen = [(item["documentId"], item["pageNumber"]) for item in normalized]
+            if len(seen) != len(set(seen)):
+                raise ValueError("duplicate pages")
+            if first_page is not None:
+                expected = {(doc_id, number) for doc_id in document_ids
+                            for number in range(first_page, (last_page or first_page) + 1)}
+                if set(seen) != expected:
+                    return []
+            elif set(document_ids) != {item["documentId"] for item in normalized}:
+                return []
+            return normalized
+        except (urllib.error.URLError, urllib.error.HTTPError, ValueError, json.JSONDecodeError) as error:
+            failure("page_fetch", error)
+            raise RuntimeError(AI_ERROR) from None
 
     def general_chat_agent(self, question: str, chat_summary: str, history: List[dict]) -> Tuple[str, str]:
         system_instruction = (
@@ -234,7 +347,7 @@ class MultiAgentOrchestrator:
             failure("general", error)
             raise RuntimeError(AI_ERROR) from None
 
-    def synthesis_agent(self, question: str, context: List[dict], chat_summary: str, history: List[dict]) -> dict:
+    def synthesis_agent(self, question: str, context: List[dict], chat_summary: str, history: List[dict], validation_reason: str | None = None) -> dict:
         context_str = ""
         for item in context:
             doc_name = item.get("documentName", f"Tài liệu #{item.get('documentId')}")
@@ -256,6 +369,8 @@ class MultiAgentOrchestrator:
         )
         if chat_summary:
             system_instruction += f"\n\n--- TÓM TẮT LỊCH SỬ HỘI THOẠI TRƯỚC ĐÓ ---\n{chat_summary}"
+        if validation_reason:
+            system_instruction += f"\nLần trước không đạt kiểm định: {validation_reason}. Hãy sửa dựa trên cùng nguồn."
         prompt = (
             f"--- NGỮ CẢNH TÀI LIỆU ---\n{context_str}\n"
             f"--- LỊCH SỬ HỘI THOẠI ---\n{history_str}\n"
@@ -295,12 +410,15 @@ class MultiAgentOrchestrator:
             return is_faithful, score
         except Exception as error:
             failure("evaluator", error)
-            if execution_trace.get() is not None:
-                return False, None
             raise RuntimeError(AI_ERROR) from None
 
 
 def generate_chat_response(request: ChatRequest) -> ChatResponse:
+    if not request.use_document_page_api:
+        # The Spring feature flag switches the complete contract, including
+        # retrieval and validation behavior, to the prior implementation.
+        from app.services.legacy_chat_service import generate_chat_response as legacy_chat
+        return legacy_chat(request)
     t_start = time.perf_counter()
     chat_log = active_chat_log.get()
     orchestrator = MultiAgentOrchestrator()
@@ -328,10 +446,12 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
     if chat_log:
         chat_log.stage = "router"
     t_router_start = time.perf_counter()
-    intent, scope = orchestrator.route_agent(request.question, request.chat_summary or "", history, catalog)
+    normalized_question = rewrite_retrieval_query(orchestrator.client, orchestrator.chat_model, request.question, history)
+    intent, scope = orchestrator.route_agent(normalized_question, request.chat_summary or "", history, catalog)
+    plan = _plan_from_route(intent, scope)
     t_router = time.perf_counter() - t_router_start
     if chat_log:
-        chat_log.emit("routed", intent=intent, mode=scope.mode if intent == "RAG" else "none")
+        chat_log.emit("routed", intent=intent, mode=plan.mode)
     
     answer = ""
     citations = []
@@ -353,27 +473,48 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
         report_progress(request.request_id, "retrieving")
         t_retrieval_start = time.perf_counter()
         if scope.mode == "targeted":
+            # A generic targeted search can cover the authorized catalog;
+            # an explicitly named source must resolve uniquely inside it.
+            selected_ids = list(catalog)
+            if scope.documents or scope.extent == "multiple" or scope.document_count is not None:
+                selected_ids, scope_notice = _planned_document_ids(
+                    scope, catalog, request.document_scope_explicit)
+            plan.document_ids = selected_ids or []
             filtered_context = orchestrator.retrieval_agent(
-                question=request.question, space_id=space_id, raw_context=raw_context,
-                document_ids=document_ids, history=history,
-            )
+                question=normalized_question, space_id=space_id, raw_context=raw_context,
+                document_ids=selected_ids, history=history,
+            ) if not scope_notice else []
         else:
-            pages, scope_notice = select_pages(scope, catalog, raw_context, request.document_scope_explicit)
+            # The new contract deliberately fetches complete selected pages.  Do not
+            # reduce them to excerpts: the proposal assumes they fit model context.
+            selected_ids, scope_notice = _planned_document_ids(
+                scope, catalog, request.document_scope_explicit)
+            plan.document_ids = selected_ids or []
             context_source = "none"
-            if pages:
-                filtered_context, scope_notice = prepare_document_context(
-                    orchestrator.client, orchestrator.chat_model, request.question, pages,
-                )
-                context_source = "ordered_pages" if filtered_context is pages else "page_excerpts"
+            if selected_ids:
+                if request.use_document_page_api:
+                    filtered_context = orchestrator.fetch_pages(
+                        request, selected_ids, scope.first_page,
+                        scope.last_page if scope.last_page is not None else scope.first_page)
+                else:
+                    pages, fetch_notice = select_pages(scope, catalog, raw_context, request.document_scope_explicit)
+                    filtered_context = pages
+                    scope_notice = scope_notice or fetch_notice
+            if filtered_context:
+                context_source = "ordered_pages"
                 event("retrieval", contextSource=context_source)
             if chat_log:
                 chat_log.emit("context", source=context_source, context_count=len(filtered_context))
         t_retrieval = time.perf_counter() - t_retrieval_start
+        if scope_notice:
+            plan.mode = "CLARIFY"
+            plan.reason = "ambiguous_or_invalid_scope"
         
         if not filtered_context:
-            insufficient_reason = "scope_needed" if scope_notice else "no_context"
+            insufficient_reason = "scope_needed" if scope_notice else ("NO_RETRIEVAL_RESULT" if scope.mode == "targeted" else "no_context")
         else:
             max_retries = 2
+            retry_reason = None
             for attempt in range(max_retries):
                 attempts_count = attempt + 1
                 if chat_log:
@@ -383,7 +524,9 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                 
                 report_progress(request.request_id, "writing" if attempt == 0 else "rewriting")
                 t_synth_start = time.perf_counter()
-                rag_result = orchestrator.synthesis_agent(request.question, filtered_context, request.chat_summary or "", history)
+                args = (request.question, filtered_context, request.chat_summary or "", history)
+                rag_result = (orchestrator.synthesis_agent(*args, validation_reason=retry_reason)
+                              if retry_reason else orchestrator.synthesis_agent(*args))
                 t_synth = time.perf_counter() - t_synth_start
                 t_synthesis_total += t_synth
                 
@@ -394,23 +537,34 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                 
                 answer = rag_result.get("answer", "")
                 citations = rag_result.get("citations", [])
-                if scope.mode != "targeted":
-                    if chat_log:
-                        chat_log.stage = "citations"
-                    citations = verified_citations(citations, filtered_context)
-                    cited_documents = {item["documentId"] for item in citations}
-                    required_documents = {item["documentId"] for item in filtered_context}
-                    citations_passed = cited_documents == required_documents
-                    if chat_log:
-                        chat_log.emit(
-                            "citations", attempt=attempts_count, result="passed" if citations_passed else "rejected",
-                            cited_documents=len(cited_documents), required_documents=len(required_documents),
-                        )
-                    if not citations_passed:
-                        if chat_log and attempts_count < max_retries:
-                            chat_log.emit("retry", reason="citation_coverage")
-                        qc_status = "failed"
-                        continue
+                # A structured response can still be unusable for chat (for
+                # example, a whitespace-only answer with hasSufficientInfo).
+                # This is a formatting failure, so it gets the same one retry
+                # as an invalid citation rather than being persisted as success.
+                if not isinstance(answer, str) or not answer.strip() or not isinstance(citations, list):
+                    qc_status = "failed"
+                    retry_reason = "Câu trả lời hoặc danh sách trích dẫn không đúng định dạng. Hãy trả lại đúng cấu trúc và dựa trên cùng nguồn."
+                    if chat_log and attempts_count < max_retries:
+                        chat_log.emit("retry", reason="response_format")
+                    continue
+                citation_count = len(citations)
+                if chat_log:
+                    chat_log.stage = "citations"
+                citations = verified_citations(citations, filtered_context)
+                cited_documents = {item["documentId"] for item in citations}
+                required_documents = {item["documentId"] for item in filtered_context}
+                citations_passed = bool(citations) and len(citations) == citation_count and (scope.mode == "targeted" or cited_documents == required_documents)
+                if chat_log:
+                    chat_log.emit(
+                        "citations", attempt=attempts_count, result="passed" if citations_passed else "rejected",
+                        cited_documents=len(cited_documents), required_documents=len(required_documents),
+                    )
+                if not citations_passed:
+                    if chat_log and attempts_count < max_retries:
+                        chat_log.emit("retry", reason="citation_coverage")
+                    qc_status = "failed"
+                    retry_reason = "Trích dẫn thiếu, không thuộc nguồn được phép hoặc không khớp nguồn. Hãy sửa dựa trên cùng nguồn."
+                    continue
                 
                 # Evaluator Agent kiểm QC câu trả lời
                 if chat_log:
@@ -424,7 +578,7 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                 if score is None:
                     qc_status = "error"
                     break
-                evaluation_passed = is_faithful or score >= 0.7
+                evaluation_passed = is_faithful and score >= 0.7
                 if chat_log:
                     chat_log.emit("evaluated", attempt=attempts_count, score=score,
                                   result="passed" if evaluation_passed else "rejected")
@@ -434,8 +588,8 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                     break
                 else:
                     qc_status = "failed"
-                    if chat_log and attempts_count < max_retries:
-                        chat_log.emit("retry", reason="evaluator")
+                    insufficient_reason = "unsupported_answer"
+                    break
 
     if intent == "GENERAL":
         if chat_log:
@@ -486,7 +640,7 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
         for item in unique_citations.values()
     ]
         
-    event("pipeline", intent=intent, retrievalMode=scope.mode if intent == "RAG" else None,
+    event("pipeline", intent=intent, plan=plan.model_dump(), retrievalMode=scope.mode if intent == "RAG" else None,
           fallback=False, insufficientReason=insufficient_reason,
           qcStatus=qc_status, contexts=filtered_context, synthesisAttempts=attempts_count,
           timings={"totalMs": (time.perf_counter() - t_start) * 1000,

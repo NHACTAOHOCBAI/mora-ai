@@ -1,5 +1,6 @@
 import json
 import unittest
+from uuid import uuid4
 from unittest.mock import Mock, patch
 
 from app.schemas.chat import ChatRequest
@@ -21,7 +22,11 @@ class DocumentContextTests(unittest.TestCase):
             patch.object(chat_service, "get_client", return_value=Mock()),
             patch.object(chat_service, "generate") as generate,
             patch.object(chat_service.MultiAgentOrchestrator, "retrieval_agent") as targeted,
+            patch.object(chat_service.MultiAgentOrchestrator, "fetch_pages") as fetch,
         ):
+            fetch.side_effect = lambda request, ids, first, last: document_context.select_pages(
+                scope, {item["documentId"]: item["documentName"] for item in pages if item["documentId"] in ids},
+                pages, explicit)[0]
             def model(*args, operation):
                 if operation == "chat_router":
                     return json.dumps({"intent": "RAG", "source_required": True,
@@ -38,7 +43,7 @@ class DocumentContextTests(unittest.TestCase):
             generate.side_effect = model
             response = chat_service.generate_chat_response(ChatRequest(
                 question="Review the requested sources", history=[], document_ids=document_ids,
-                document_scope_explicit=explicit, context=pages,
+                document_scope_explicit=explicit, context=pages, use_document_page_api=True,
             ))
             targeted.assert_not_called()
             operations = [call.kwargs["operation"] for call in generate.call_args_list]
@@ -116,3 +121,68 @@ class DocumentContextTests(unittest.TestCase):
             generate.side_effect = None
             generate.return_value = json.dumps({"excerpts": [{"pageNumber": 1, "quote": "Invented"}]})
             self.assertEqual(document_context.prepare_document_context(Mock(), "test", "Summarize", pages), ([], None))
+
+
+class PageFetchContractTests(unittest.TestCase):
+    def _request(self):
+        return ChatRequest(
+            question="Read pages", history=[], space_id=3, request_id=uuid4(),
+            use_document_page_api=True, page_access_token="capability",
+        )
+
+    def _response(self, pages):
+        response = Mock()
+        response.read.return_value = json.dumps({"pages": pages}).encode()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        return response
+
+    def test_page_api_response_is_scope_checked_and_sorted(self):
+        agent = chat_service.MultiAgentOrchestrator.__new__(chat_service.MultiAgentOrchestrator)
+        response = self._response([
+            {"documentId": 2, "documentName": "second", "pageNumber": 3, "text": "three"},
+            {"documentId": 1, "documentName": "first", "pageNumber": 2, "text": "two"},
+            {"documentId": 1, "documentName": "first", "pageNumber": 1, "text": "one"},
+        ])
+        with patch("app.services.chat_service.urllib.request.urlopen", return_value=response):
+            pages = agent.fetch_pages(self._request(), [1, 2])
+        self.assertEqual([(page["documentId"], page["pageNumber"]) for page in pages], [(1, 1), (1, 2), (2, 3)])
+
+    def test_page_api_response_cannot_expand_capability_scope(self):
+        agent = chat_service.MultiAgentOrchestrator.__new__(chat_service.MultiAgentOrchestrator)
+        response = self._response([
+            {"documentId": 99, "documentName": "forbidden", "pageNumber": 1, "text": "no"},
+        ])
+        with patch("app.services.chat_service.urllib.request.urlopen", return_value=response):
+            with self.assertRaisesRegex(RuntimeError, "Dịch vụ AI"):
+                agent.fetch_pages(self._request(), [1])
+
+    def test_incomplete_requested_range_does_not_supply_partial_context(self):
+        agent = chat_service.MultiAgentOrchestrator.__new__(chat_service.MultiAgentOrchestrator)
+        response = self._response([
+            {"documentId": 1, "documentName": "first", "pageNumber": 2, "text": "two"},
+        ])
+        with patch("app.services.chat_service.urllib.request.urlopen", return_value=response):
+            self.assertEqual(agent.fetch_pages(self._request(), [1], 2, 3), [])
+
+
+class PipelineContractTests(unittest.TestCase):
+    def test_empty_search_does_not_generate_or_evaluate(self):
+        with patch.object(chat_service, "MultiAgentOrchestrator") as factory:
+            agent = factory.return_value
+            agent.route_agent.return_value = ("RAG", DEFAULT_SCOPE)
+            agent.retrieval_agent.return_value = []
+            response = chat_service.generate_chat_response(ChatRequest(
+                question="Explain this", history=[], space_id=3, document_ids=[1],
+                document_names={1: "source"}, use_document_page_api=True,
+            ))
+            self.assertFalse(response.answerFound)
+            agent.synthesis_agent.assert_not_called()
+            agent.evaluator_agent.assert_not_called()
+
+    def test_rollback_uses_legacy_pipeline(self):
+        from app.services import legacy_chat_service
+        with patch.object(legacy_chat_service, "generate_chat_response") as legacy:
+            request = ChatRequest(question="Hello", history=[], use_document_page_api=False)
+            self.assertIs(chat_service.generate_chat_response(request), legacy.return_value)
+            legacy.assert_called_once_with(request)
