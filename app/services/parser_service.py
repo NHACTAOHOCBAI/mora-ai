@@ -10,8 +10,6 @@ from app.core.config import settings
 from app.services.openai_service import RetryableGenerationError, get_client, generate
 
 
-PAGE_TIMEOUT_SECONDS = 25
-PARSE_TIMEOUT_SECONDS = 540
 MAX_IMAGE_EDGE = 2400
 _PDFIUM_LOCK = Lock()
 
@@ -51,10 +49,14 @@ def _read_page_image(client, model, png, deadline):
          "detail": "high"},
     ]}]
     for attempt in range(2):
-        if deadline - time.monotonic() < PAGE_TIMEOUT_SECONDS:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise TimeoutError("PDF parsing deadline exceeded")
         try:
-            markdown = generate(client, model, content, IMAGE_INSTRUCTIONS, operation="pdf_parsing").strip()
+            attempt_client = client.with_options(
+                timeout=min(settings.pdf_page_timeout_seconds, remaining), max_retries=0,
+            )
+            markdown = generate(attempt_client, model, content, IMAGE_INSTRUCTIONS, operation="pdf_parsing").strip()
             if not markdown:
                 raise RetryableGenerationError("Empty page extraction")
         except (RetryableGenerationError, TimeoutError):
@@ -66,8 +68,9 @@ def _read_page_image(client, model, png, deadline):
             return markdown
 
 
-def parse_pdf_images(pdf_bytes):
-    deadline = time.monotonic() + PARSE_TIMEOUT_SECONDS
+def parse_pdf_images(pdf_bytes, deadline):
+    if time.monotonic() >= deadline:
+        raise TimeoutError("PDF parsing deadline exceeded")
     with _PDFIUM_LOCK:
         document = pypdfium2.PdfDocument(pdf_bytes)
     try:
@@ -75,21 +78,26 @@ def parse_pdf_images(pdf_bytes):
             page_count = len(document)
         if not page_count:
             raise ValueError("PDF không có trang để xử lý")
-        client = get_client().with_options(timeout=PAGE_TIMEOUT_SECONDS, max_retries=0)
+        client = get_client()
         model = settings.openai_parser_model
         pages = []
         for page_index in range(page_count):
             page_num = page_index + 1
             try:
-                if deadline - time.monotonic() < PAGE_TIMEOUT_SECONDS:
+                if time.monotonic() >= deadline:
                     raise TimeoutError("PDF parsing deadline exceeded")
                 png = _render_png(document, page_index)
                 text = _read_page_image(client, model, png, deadline)
                 pages.append({"pageNumber": page_num, "text": text})
                 del png
             except Exception as error:
-                logger.warning("PDF image parsing failed on page {} of {} ({})",
-                               page_num, page_count, type(error).__name__)
+                logger.warning(
+                    "PDF image parsing failed on page {} of {} (reason={}, remaining_seconds={:.2f})",
+                    page_num, page_count,
+                    "pdf_deadline_exceeded" if isinstance(error, TimeoutError)
+                    else getattr(error, "error_type", type(error).__name__),
+                    max(0, deadline - time.monotonic()),
+                )
                 raise
         return pages
     finally:

@@ -11,10 +11,15 @@ class Settings(BaseSettings):
     openai_embedding_model: str | None = Field(default=None, validation_alias="MORA_RUNTIME_EMBEDDING_MODEL")
     openai_timeout: float = 60.0
     openai_max_retries: int = 2
+    pdf_page_timeout_seconds: float = Field(default=45, gt=0, allow_inf_nan=False)
+    pdf_parse_timeout_seconds: float = Field(default=1200, gt=0, allow_inf_nan=False)
     backend_url: str = "http://localhost:8080"
     ai_service_internal_key: Optional[str] = None
     chat_page_fetch_timeout: float = 20.0
     chat_trace_include_questions: bool = False
+    eval_space_id: int | None = None
+    eval_capture_dir: str | None = None
+    eval_otlp_endpoint: str | None = None
     runtime_model_prices: dict[str, dict[str, float]] = Field(default_factory=dict, exclude=True)
     retrieval_enabled: bool = False
 

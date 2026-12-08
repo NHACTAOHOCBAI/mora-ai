@@ -13,6 +13,7 @@ from pypdf.generic import DecodedStreamObject, NameObject
 from fastapi.testclient import TestClient
 from qdrant_client import QdrantClient
 from qdrant_client.models import VectorParams, Distance
+from openai import APITimeoutError
 
 # Import the app without touching a running database.
 memory = QdrantClient(":memory:")
@@ -396,7 +397,9 @@ class OpenAiMigrationTests(unittest.TestCase):
         diagrams = [chunk for chunk in chunks if chunk.chunkType == "DIAGRAM"]
         self.assertEqual([(chunk.pageNumber, chunk.content) for chunk in diagrams],
                          [(2, "[MÔ TẢ SƠ ĐỒ / HÌNH ẢNH]\nBiểu đồ")])
-        sdk.with_options.assert_called_once_with(timeout=25, max_retries=0)
+        self.assertEqual(sdk.with_options.call_count, len(extracted))
+        for call in sdk.with_options.call_args_list:
+            self.assertEqual(call.kwargs, {"timeout": 45, "max_retries": 0})
         for call in sdk.responses.create.call_args_list:
             image, = call.kwargs["input"][0]["content"]
             self.assertEqual(image["type"], "input_image")
@@ -427,15 +430,47 @@ class OpenAiMigrationTests(unittest.TestCase):
         retry_calls = sdk.responses.create.call_args_list[1:]
         self.assertEqual(retry_calls[0].kwargs["input"], retry_calls[1].kwargs["input"])
 
+    def test_long_pdf_retries_with_remaining_budget_and_returns_every_page(self):
+        sdk = Mock()
+        sdk.with_options.return_value = sdk
+        now = [0.0]
+        attempts = 0
+
+        def read_page(**kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 56:
+                now[0] = 1188.0
+            if attempts == 57:
+                now[0] = 1192.0
+                raise APITimeoutError(request=Mock())
+            return SimpleNamespace(status="completed", output_text="Extracted page")
+
+        sdk.responses.create.side_effect = read_page
+        document = Mock()
+        document.__len__ = Mock(return_value=57)
+        with (
+            patch.object(parser_service, "time", SimpleNamespace(monotonic=lambda: now[0])),
+            patch.object(parser_service.pypdfium2, "PdfDocument", return_value=document),
+            patch.object(parser_service, "_render_png", return_value=b"page"),
+            patch.object(parser_service, "get_client", return_value=sdk),
+        ):
+            pages = parser_service.parse_pdf_images(b"pdf", deadline=1200)
+
+        self.assertEqual([page["pageNumber"] for page in pages], list(range(1, 58)))
+        self.assertEqual(attempts, 58)
+        self.assertEqual([call.kwargs["timeout"] for call in sdk.with_options.call_args_list[-2:]], [12, 8])
+        document.close.assert_called_once_with()
+
     def test_pdf_parse_http_deadline_does_not_wait_for_a_stuck_worker(self):
         release = Event()
 
-        def stuck_parse(content):
+        def stuck_parse(content, deadline):
             release.wait(timeout=5)
             return [{"pageNumber": 1, "text": "Late response"}]
 
         with (
-            patch("app.api.v1.endpoints.parse.PARSE_TIMEOUT_SECONDS", 0.05),
+            patch.object(settings, "pdf_parse_timeout_seconds", 0.05),
             patch("app.api.v1.endpoints.parse.parse_pdf_images", side_effect=stuck_parse),
         ):
             try:
@@ -590,7 +625,7 @@ class OpenAiMigrationTests(unittest.TestCase):
 
     def test_slow_pdf_parsing_does_not_block_other_requests(self):
         started, release = Event(), Event()
-        def slow_parse(content):
+        def slow_parse(content, deadline):
             started.set()
             release.wait(timeout=5)
             return [{"pageNumber": 1, "text": "Parsed"}]

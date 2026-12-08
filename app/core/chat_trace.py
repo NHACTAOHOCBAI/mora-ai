@@ -9,6 +9,7 @@ from urllib.request import Request, urlopen
 from loguru import logger
 
 from app.core.config import settings
+from app.core.eval_trace import eval_span
 
 _run = ContextVar("space_chat_trace", default=None)
 _parent = ContextVar("space_chat_trace_parent", default=None)
@@ -137,7 +138,7 @@ class Span:
 @contextmanager
 def trace_step(step, **data):
     coordinates = {key: data[key] for key in ("round", "taskIndex", "attempt") if key in data}
-    with trace_coordinates(**coordinates):
+    with trace_coordinates(**coordinates), eval_span(step, data):
         span = Span(step, data)
         span.emit("running", data)
         token = _parent.set(span.id)

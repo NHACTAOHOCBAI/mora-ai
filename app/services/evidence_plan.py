@@ -209,7 +209,10 @@ def execute_plan(client, model, question, plan, scope, catalog, explicit, search
     def load_pages(task_catalog, first=None, last=None):
         key = (tuple(task_catalog), first, last)
         if key not in fetched:
-            fetched[key] = fetch_pages(list(task_catalog), first, last)
+            fetched[key] = trace_call(
+                "fetch_pages", lambda: fetch_pages(list(task_catalog), first, last),
+                lambda result: {"count": len(result)}, firstPage=first, lastPage=last,
+            )
         return fetched[key]
 
     budget = ReadBudget((started_at if started_at is not None else time.monotonic()) + RETRIEVAL_SECONDS)

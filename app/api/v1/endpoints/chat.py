@@ -12,6 +12,7 @@ from app.core.runtime_config import RuntimeConfigurationError
 from app.core.usage_tracking import collect_usage
 from app.core.chat_trace import capture_chat_trace, trace_branch, trace_step
 from app.core.chat_logging import ChatLog, active_chat_log
+from app.core.eval_trace import capture_eval
 
 router = APIRouter()
 
@@ -62,9 +63,11 @@ def chat_endpoint(request: ChatRequest, x_ai_service_key: str | None = Header(de
     try:
         chat_log.emit("started", outcome="started", **chat_log.previews(question=request.question))
         key = (settings.ai_service_internal_key or "").strip()
-        trace_enabled = bool(request.trace_enabled and key and isinstance(x_ai_service_key, str)
+        authenticated = bool(key and isinstance(x_ai_service_key, str)
                              and hmac.compare_digest(key.encode(), x_ai_service_key.encode()))
-        with capture_chat_trace(request.request_id, trace_enabled), collect_usage() as usage:
+        with (capture_eval(request, authenticated),
+              capture_chat_trace(request.request_id, request.trace_enabled and authenticated),
+              collect_usage() as usage):
             trace_branch("dispatch", "pipeline")
             try:
                 with trace_step("pipeline", question=request.question[:1000]) as trace:

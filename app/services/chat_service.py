@@ -10,6 +10,7 @@ from app.services.openai_service import get_client, generate, AI_ERROR
 from app.core.config import settings
 from app.core.chat_progress import report_progress
 from app.core.chat_logging import active_chat_log
+from app.core.eval_trace import record_eval_result, record_eval_sources
 from app.core.chat_trace import trace_branch, trace_note, trace_sources, trace_step
 from app.services.document_context import (
     DEFAULT_SCOPE, DocumentScope, authorized_catalog,
@@ -482,6 +483,7 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                 
                 report_progress(request.progress_id or request.request_id, "writing" if attempt == 0 else "rewriting")
                 t_synth_start = time.perf_counter()
+                record_eval_sources(filtered_context)
                 with trace_step("synthesis", attempt=attempt + 1, question=request.question[:1000],
                                 sources=trace_sources(filtered_context)) as trace:
                     rag_result = orchestrator.synthesis_agent(
@@ -647,6 +649,7 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
         outcome = "clarification" if scope_notice else "insufficient_evidence"
     elif planned_evidence and planned_evidence.coverage_limited:
         outcome = "partial_coverage"
+    record_eval_result(outcome)
     with trace_step("ai_result", answerFound=intent == "GENERAL" or is_rag_success, answer=answer[:1000],
                     citationCount=len(citations_mapped), status=outcome) as trace:
         trace.branch("usage")
