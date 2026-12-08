@@ -22,7 +22,7 @@ with patch("qdrant_client.QdrantClient", return_value=memory):
 
 from app.core.config import settings
 from app.schemas.chunk import SemanticChunk
-from app.services import openai_service, chat_service, parser_service
+from app.services import openai_service, chat_service, legacy_chat_service, parser_service
 from app.services.chunking_service import extract_semantic_chunks_from_pages
 
 
@@ -62,7 +62,7 @@ class OpenAiMigrationTests(unittest.TestCase):
                 store.search_sparse.side_effect = lambda **args: [source] if "deadlock" in args["query"] else []
                 get_ranker.return_value.rerank.return_value = [{"meta": source.copy(), "score": 0.9}]
                 response = self.client.post("/api/chat", json={
-                    "question": question, "spaceId": 4, "documentIds": [12],
+                    "question": question, "spaceId": 4, "documentIds": [12], "use_document_page_api": True,
                     "history": history + [{"sender": "user", "text": question}],
                 })
                 self.assertEqual(response.status_code, 200)
@@ -85,17 +85,33 @@ class OpenAiMigrationTests(unittest.TestCase):
                 self.assertNotIn("Điều kiện của định lý Bayes.", prompt)
 
 
+    def test_rewrite_skips_or_falls_back_to_original_question(self):
+        question = "Điều kiện thứ ba nghĩa là gì?"
+        history = [{"sender": "assistant", "text": "Đang học về bế tắc."}]
+        client = Mock()
+        with patch.object(legacy_chat_service, "generate") as generate:
+            for standalone, messages in (("Định lý Bayes là gì?", history), (question, [])):
+                self.assertEqual(legacy_chat_service.rewrite_retrieval_query(client, "model", standalone, messages),
+                                 standalone)
+            generate.assert_not_called()
+            for result in (json.dumps({"query": question}), '{"query": " "}', "{}", TimeoutError(), RuntimeError()):
+                with self.subTest(result=result):
+                    generate.side_effect = [result]
+                    self.assertEqual(legacy_chat_service.rewrite_retrieval_query(client, "model", question, history),
+                                     question)
+
     def test_general_chat_and_disabled_retrieval_skip_index(self):
         payload = {"question": "Cho ví dụ cụ thể hơn đi", "spaceId": 4,
                    "history": [{"sender": "assistant", "text": "Deadlock"}]}
         with (
-            patch.object(chat_service, "get_client", return_value=Mock()),
+            patch.object(legacy_chat_service, "get_client", return_value=Mock()),
             patch.object(settings, "retrieval_enabled", False),
             patch("app.services.retrieval_service.hybrid_retrieve") as retrieve,
-            patch.object(chat_service.MultiAgentOrchestrator, "route_agent", side_effect=[
-                ("GENERAL", chat_service.DEFAULT_SCOPE), ("RAG", chat_service.DEFAULT_SCOPE),
+            patch.object(legacy_chat_service, "rewrite_retrieval_query") as rewrite,
+            patch.object(legacy_chat_service.MultiAgentOrchestrator, "route_agent", side_effect=[
+                ("GENERAL", legacy_chat_service.DEFAULT_SCOPE), ("RAG", legacy_chat_service.DEFAULT_SCOPE),
             ]),
-            patch.object(chat_service.MultiAgentOrchestrator, "general_chat_agent", return_value=("Example", "")),
+            patch.object(legacy_chat_service.MultiAgentOrchestrator, "general_chat_agent", return_value=("Example", "")),
         ):
             for document_ids, expected_found in (([], True), ([12], False)):
                 response = self.client.post("/api/chat", json={**payload, "documentIds": document_ids})
@@ -134,13 +150,13 @@ class OpenAiMigrationTests(unittest.TestCase):
                 document_scope=chat_service.DEFAULT_SCOPE))
         sdk.responses.create.return_value = SimpleNamespace(status="completed", output_text="Xin chào bạn!")
         with patch.object(chat_service, "get_client", return_value=sdk):
-            response = self.client.post("/api/chat", json={"question": "Chào", "history": []})
+            response = self.client.post("/api/chat", json={"question": "Chào", "history": [], "use_document_page_api": True})
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json()["answer"], "Xin chào bạn!")
             self.assertFalse(sdk.responses.create.call_args.kwargs["store"])
             for failure in ("401 invalid key secret-value", "429 quota secret-value", "timeout secret-value"):
                 sdk.responses.create.side_effect = RuntimeError(failure)
-                response = self.client.post("/api/chat", json={"question": "Chào", "history": []})
+                response = self.client.post("/api/chat", json={"question": "Chào", "history": [], "use_document_page_api": True})
                 self.assertEqual(response.status_code, 503)
                 self.assertNotIn("secret-value", response.text)
 
@@ -161,7 +177,7 @@ class OpenAiMigrationTests(unittest.TestCase):
             patch.object(settings, "ai_usage_pricing_version", "test"),
             patch.object(type(settings), "model_prices", return_value={"test-model": {"input": 1, "output": 1}}),
         ):
-            response = self.client.post("/api/chat", json={"question": "Hello", "history": []})
+            response = self.client.post("/api/chat", json={"question": "Hello", "history": [], "use_document_page_api": True})
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.json()["answerFound"])
         usage, = response.json()["usage"]
@@ -193,7 +209,7 @@ class OpenAiMigrationTests(unittest.TestCase):
                              return_value=("Trả lời chung", "")) as general_chat,
             ):
                 response = self.client.post("/api/chat", json={
-                    "question": question, "history": history, "documentIds": [],
+                    "question": question, "history": history, "documentIds": [], "use_document_page_api": True,
                 })
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.json()["answerFound"], expected)
@@ -203,13 +219,19 @@ class OpenAiMigrationTests(unittest.TestCase):
                 else:
                     general_chat.assert_not_called()
                     self.assertIn("chưa tìm được đủ căn cứ", response.json()["answer"])
-                self.assertIn(question, router.call_args.args[2])
+                route_call = next(call for call in router.call_args_list if call.kwargs["operation"] == "chat_router")
+                self.assertIn(question, route_call.args[2])
                 for message in history:
-                    self.assertIn(message["text"], router.call_args.args[2])
+                    self.assertIn(message["text"], route_call.args[2])
 
     def test_citations_and_summary_preserve_contract(self):
         citation = {"pageNumber": 2, "quote": "Nguồn", "documentId": 7, "documentName": "Bài học"}
-        with patch.object(chat_service, "get_client", return_value=Mock()), patch.object(chat_service, "generate") as generate:
+        with (
+            patch.object(chat_service, "get_client", return_value=Mock()),
+            patch.object(legacy_chat_service, "get_client", return_value=Mock()),
+            patch.object(chat_service, "generate", return_value="Tóm tắt"),
+            patch.object(legacy_chat_service, "generate") as generate,
+        ):
             generate.side_effect = [
                 json.dumps({"intent": "RAG", "reason": "learning"}),
                 json.dumps({"answer": "Nội dung", "citations": [citation, citation],
@@ -222,27 +244,136 @@ class OpenAiMigrationTests(unittest.TestCase):
             self.assertEqual(response.json()["citations"], [citation])
             self.assertNotIn("promptSent", response.json())
             self.assertNotIn("condensedQuestion", response.json())
-            generate.side_effect = None
-            generate.return_value = "Tóm tắt"
             response = self.client.post("/api/chat/summarize", json={"history": [{"sender": "user", "text": "Hỏi"}]})
             self.assertEqual(response.json(), {"summary": "Tóm tắt", "usage": []})
 
     def test_evaluator_failure_returns_api_error(self):
         with patch.object(chat_service, "get_client", return_value=Mock()), patch.object(
             chat_service, "generate"
-        ) as generate:
+        ) as generate, patch.object(chat_service.MultiAgentOrchestrator, "retrieval_agent", return_value=[
+            {"documentId": 7, "documentName": "Lesson", "pageNumber": 1, "text": "Document text"},
+        ]):
             generate.side_effect = [
                 json.dumps({"intent": "RAG"}),
-                json.dumps({"answer": "Unverified", "citations": [], "hasSufficientInfo": True}),
+                json.dumps({"answer": "Unverified", "citations": [{"documentId": 7, "pageNumber": 1, "quote": "Document text"}], "hasSufficientInfo": True}),
                 RuntimeError("Evaluator unavailable"),
             ]
             response = self.client.post("/api/chat", json={
                 "question": "What does the document say?",
                 "history": [],
-                "context": [{"pageNumber": 1, "text": "Document text"}],
+                "use_document_page_api": True, "document_ids": [7],
             })
         self.assertEqual(response.status_code, 503)
         self.assertNotIn("Unverified", response.text)
+
+    def test_metadata_page_range_endpoint_fetches_only_requested_pages(self):
+        from uuid import uuid4
+        request_id = uuid4()
+        progress_id = uuid4()
+        source = {"documentId": 7, "documentName": "Lesson", "pageNumber": 2, "text": "Full page " * 1000}
+        scope = chat_service.DEFAULT_SCOPE.model_copy(update={"mode": "page", "first_page": 2})
+        citation = {"documentId": 7, "pageNumber": 2, "quote": "Full page"}
+        page_response = Mock()
+        page_response.read.return_value = json.dumps({"pages": [source]}).encode()
+        with (
+            patch.object(chat_service, "get_client"),
+            patch.object(chat_service.MultiAgentOrchestrator, "route_agent", return_value=("RAG", scope)),
+            patch.object(chat_service.MultiAgentOrchestrator, "retrieval_agent") as retrieve,
+            patch.object(chat_service, "report_progress") as progress,
+            patch.object(chat_service.urllib.request, "urlopen") as fetch,
+            patch.object(chat_service, "generate") as generate,
+        ):
+            fetch.return_value.__enter__.return_value = page_response
+            generate.side_effect = [
+                json.dumps({"answer": "Explanation", "citations": [citation], "hasSufficientInfo": True}),
+                json.dumps({"is_faithful": True, "hallucinations": [], "score": 1.0}),
+            ]
+            response = self.client.post("/api/chat", json={
+                "question": "Explain page 2", "history": [], "space_id": 1,
+                "document_ids": [7], "document_names": {"7": "Lesson"}, "use_document_page_api": True,
+                "page_access_token": "scoped-token", "request_id": str(request_id), "progress_id": str(progress_id),
+            })
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["answerFound"])
+        self.assertEqual(json.loads(fetch.call_args.args[0].data), {
+            "documentIds": [7], "firstPage": 2, "lastPage": None,
+            "requestId": str(request_id), "token": "scoped-token",
+        })
+        self.assertIn(source["text"], generate.call_args_list[0].args[2])
+        retrieve.assert_not_called()
+        self.assertEqual([call.args for call in progress.call_args_list],
+                         [(progress_id, stage) for stage in ("retrieving", "writing", "checking")])
+
+    def test_terminal_logs_correlate_both_pipelines_and_gate_previews(self):
+        from uuid import uuid4
+        from loguru import logger
+
+        question = "Câu hỏi riêng\n" + "x" * 490 + "hidden-tail"
+        answer = "Câu trả lời riêng\nDòng thứ hai"
+        for service, metadata in ((chat_service, True), (legacy_chat_service, False)):
+            for include in (False, True):
+                with self.subTest(metadata=metadata, include=include):
+                    lines = []
+                    sink = logger.add(lambda message: lines.append(message.record["message"]))
+                    request_id = str(uuid4())
+                    attempt_id = str(uuid4())
+                    try:
+                        with (
+                            patch.object(settings, "chat_trace_include_questions", include),
+                            patch.object(service, "get_client"),
+                            patch.object(service.MultiAgentOrchestrator, "route_agent",
+                                         return_value=("GENERAL", service.DEFAULT_SCOPE)),
+                            patch.object(service.MultiAgentOrchestrator, "general_chat_agent",
+                                         return_value=(answer, "prompt-secret")),
+                        ):
+                            response = self.client.post("/api/chat", json={
+                                "request_id": request_id, "progress_id": attempt_id, "space_id": 4,
+                                "question": question, "history": [], "use_document_page_api": metadata,
+                            })
+                    finally:
+                        logger.remove(sink)
+                    self.assertEqual(response.status_code, 200)
+                    trace = [line for line in lines if f"request_id={request_id}" in line]
+                    self.assertEqual(sum(line.startswith("chat.completed ") for line in trace), 1)
+                    self.assertTrue(all(f'attempt_id="{attempt_id}"' in line for line in trace))
+                    self.assertTrue(all(f'pipeline="{"metadata" if metadata else "legacy"}"' in line for line in trace))
+                    output = "\n".join(trace)
+                    self.assertIn('outcome="answered"', output)
+                    self.assertNotIn("prompt-secret", output)
+                    self.assertNotIn("hidden-tail", output)
+                    self.assertEqual("Câu hỏi riêng" in output, include)
+                    self.assertEqual("Câu trả lời riêng" in output, include)
+                    self.assertTrue(all("\n" not in line for line in trace))
+
+    def test_metadata_terminal_distinguishes_empty_retrieval_from_service_error(self):
+        from loguru import logger
+
+        for unavailable in (False, True):
+            with self.subTest(unavailable=unavailable):
+                messages = []
+                sink = logger.add(lambda message: messages.append(message.record["message"]))
+                try:
+                    with (
+                        patch.object(settings, "retrieval_enabled", True),
+                        patch.object(chat_service, "get_client"),
+                        patch.object(chat_service.MultiAgentOrchestrator, "route_agent",
+                                     return_value=("RAG", chat_service.DEFAULT_SCOPE)),
+                        patch.object(chat_service.MultiAgentOrchestrator, "fetch_pages", return_value=[]),
+                        patch("app.services.retrieval_service.hybrid_retrieve", return_value=[],
+                              side_effect=RuntimeError("private-provider-body") if unavailable else None),
+                    ):
+                        response = self.client.post("/api/chat", json={
+                            "space_id": 4, "document_ids": [1], "question": "Find a detail",
+                            "history": [], "use_document_page_api": True,
+                        })
+                finally:
+                    logger.remove(sink)
+                self.assertEqual(response.status_code, 503 if unavailable else 200)
+                output = "\n".join(messages)
+                self.assertNotIn("chat.synthesis", output)
+                self.assertNotIn("private-provider-body", output)
+                self.assertEqual("NO_RETRIEVAL_RESULT" in output, not unavailable)
+                self.assertIn('outcome="error"' if unavailable else 'outcome="insufficient_evidence"', output)
 
     def test_chat_routes_only_return_json(self):
         paths = app.openapi()["paths"]
@@ -395,7 +526,7 @@ class OpenAiMigrationTests(unittest.TestCase):
             hybrid_retrieve("question", 1, Mock())
 
     def test_missing_or_invalid_plan_uses_saved_pages_when_index_disabled_or_empty(self):
-        source = {"pageNumber": 2, "text": "Saved lesson", "documentId": 7}
+        source = {"pageNumber": 2, "text": "Saved lesson", "documentId": 7, "documentName": "Lesson"}
         citation = {"pageNumber": 2, "quote": source["text"], "documentId": 7}
         cases = [(False, None), (True, {"tasks": []}), (True, {"tasks": [{"action": "invalid"}]})]
         for enabled, plan in cases:
@@ -405,6 +536,7 @@ class OpenAiMigrationTests(unittest.TestCase):
                 patch.object(chat_service, "get_client", return_value=Mock()),
                 patch("app.services.retrieval_service.hybrid_retrieve", return_value=[]) as retrieve,
                 patch.object(chat_service, "generate") as generate,
+                patch.object(chat_service.MultiAgentOrchestrator, "fetch_pages", return_value=[source]),
             ):
                 generate.side_effect = [
                     json.dumps({"intent": "RAG", "evidence_plan": plan}),
@@ -413,7 +545,7 @@ class OpenAiMigrationTests(unittest.TestCase):
                 ]
                 response = self.client.post("/api/chat", json={
                     "question": "Saved lesson", "spaceId": 1, "documentIds": [7], "history": [],
-                    "context": [source, {**source, "documentId": 8}],
+                    "use_document_page_api": True,
                 })
                 self.assertEqual(response.status_code, 200)
                 self.assertTrue(response.json()["answerFound"])
@@ -431,7 +563,7 @@ class OpenAiMigrationTests(unittest.TestCase):
         ):
             response = self.client.post("/api/chat", json={
                 "question": "Saved lesson", "spaceId": 1, "documentIds": [7], "history": [],
-                "context": [{"pageNumber": 2, "text": "Saved lesson", "documentId": 7}],
+                "use_document_page_api": True,
             })
         self.assertEqual(response.status_code, 503)
         generate.assert_called_once()
@@ -440,6 +572,9 @@ class OpenAiMigrationTests(unittest.TestCase):
         with (
             patch.object(chat_service, "get_client", return_value=Mock()),
             patch.object(chat_service, "generate") as generate,
+            patch.object(chat_service.MultiAgentOrchestrator, "fetch_pages", return_value=[
+                {"pageNumber": 2, "text": "Saved lesson", "documentId": 7},
+            ]),
         ):
             bad_answer = json.dumps({
                 "answer": "Saved lesson", "hasSufficientInfo": True,
@@ -448,7 +583,7 @@ class OpenAiMigrationTests(unittest.TestCase):
             generate.side_effect = [json.dumps({"intent": "RAG"}), bad_answer, bad_answer]
             response = self.client.post("/api/chat", json={
                 "question": "Saved lesson", "documentIds": [7], "history": [],
-                "context": [{"pageNumber": 2, "text": "Saved lesson", "documentId": 7}],
+                "use_document_page_api": True,
             })
         self.assertEqual(response.status_code, 200)
         self.assertFalse(response.json()["answerFound"])
@@ -466,13 +601,23 @@ class OpenAiMigrationTests(unittest.TestCase):
             patch.object(chat_service.MultiAgentOrchestrator, "retrieval_agent") as retrieve,
         ):
             response = self.client.post("/api/chat", json={
-                "question": "Nó là gì?", "documentIds": [7], "history": [],
+                "question": "Nó là gì?", "documentIds": [7], "history": [], "use_document_page_api": True,
             })
         self.assertEqual(response.status_code, 200)
         self.assertFalse(response.json()["answerFound"])
         self.assertEqual(response.json()["answer"], notice)
         retrieve.assert_not_called()
         generate.assert_called_once()
+
+    def test_chat_uses_saved_pages_while_vector_migration_is_disabled(self):
+        context = [{"pageNumber": 2, "text": "Saved lesson", "documentId": 7}]
+        with patch.object(settings, "retrieval_enabled", False), \
+                patch.object(legacy_chat_service, "get_client", return_value=Mock()), \
+                patch("app.services.retrieval_service.hybrid_retrieve") as retrieve:
+            result = legacy_chat_service.MultiAgentOrchestrator().retrieval_agent(
+                "question", space_id=1, raw_context=context, document_ids=[7])
+        self.assertEqual(result, context)
+        retrieve.assert_not_called()
 
     def test_empty_allowed_document_list_never_searches_stale_vectors(self):
         with patch.object(settings, "retrieval_enabled", True), \
@@ -481,7 +626,7 @@ class OpenAiMigrationTests(unittest.TestCase):
                 patch("app.services.retrieval_service.hybrid_retrieve") as retrieve:
             generate.side_effect = [json.dumps({"intent": "RAG", "reason": "learning"}), "General answer"]
             response = self.client.post("/api/chat", json={"question": "Question", "history": [],
-                                       "space_id": 1, "document_ids": [], "context": []})
+                                       "space_id": 1, "document_ids": [], "context": [], "use_document_page_api": True})
         self.assertEqual(response.status_code, 200)
         retrieve.assert_not_called()
         self.assertEqual(response.json()["citations"], [])

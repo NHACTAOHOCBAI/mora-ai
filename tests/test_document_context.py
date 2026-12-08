@@ -1,5 +1,6 @@
 import json
 import unittest
+from uuid import uuid4
 from unittest.mock import Mock, patch
 
 from app.schemas.chat import ChatRequest
@@ -21,7 +22,11 @@ class DocumentContextTests(unittest.TestCase):
             patch.object(chat_service, "get_client", return_value=Mock()),
             patch.object(chat_service, "generate") as generate,
             patch.object(chat_service.MultiAgentOrchestrator, "retrieval_agent") as targeted,
+            patch.object(chat_service.MultiAgentOrchestrator, "fetch_pages") as fetch,
         ):
+            fetch.side_effect = lambda request, ids, first, last: document_context.select_pages(
+                scope, {item["documentId"]: item["documentName"] for item in pages if item["documentId"] in ids},
+                pages, explicit)[0]
             def model(*args, operation):
                 if operation == "chat_router":
                     return json.dumps({"intent": "RAG", "source_required": True,
@@ -38,7 +43,8 @@ class DocumentContextTests(unittest.TestCase):
             generate.side_effect = model
             response = chat_service.generate_chat_response(ChatRequest(
                 question="Review the requested sources", history=[], document_ids=document_ids,
-                document_scope_explicit=explicit, context=pages,
+                document_scope_explicit=explicit, use_document_page_api=True,
+                document_names={item["documentId"]: item["documentName"] for item in pages},
             ))
             targeted.assert_not_called()
             operations = [call.kwargs["operation"] for call in generate.call_args_list]
@@ -116,3 +122,204 @@ class DocumentContextTests(unittest.TestCase):
             generate.side_effect = None
             generate.return_value = json.dumps({"excerpts": [{"pageNumber": 1, "quote": "Invented"}]})
             self.assertEqual(document_context.prepare_document_context(Mock(), "test", "Summarize", pages), ([], None))
+
+
+class PageFetchContractTests(unittest.TestCase):
+    def _request(self):
+        return ChatRequest(
+            question="Read pages", history=[], space_id=3, request_id=uuid4(),
+            use_document_page_api=True, page_access_token="capability",
+        )
+
+    def _response(self, pages):
+        response = Mock()
+        response.read.return_value = json.dumps({"pages": pages}).encode()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        return response
+
+    def test_page_api_response_is_scope_checked_and_sorted(self):
+        agent = chat_service.MultiAgentOrchestrator.__new__(chat_service.MultiAgentOrchestrator)
+        response = self._response([
+            {"documentId": 2, "documentName": "second", "pageNumber": 3, "text": "three"},
+            {"documentId": 1, "documentName": "first", "pageNumber": 2, "text": "two"},
+            {"documentId": 1, "documentName": "first", "pageNumber": 1, "text": "one"},
+        ])
+        with patch("app.services.chat_service.urllib.request.urlopen", return_value=response):
+            pages = agent.fetch_pages(self._request(), [1, 2])
+        self.assertEqual([(page["documentId"], page["pageNumber"]) for page in pages], [(1, 1), (1, 2), (2, 3)])
+
+    def test_page_api_response_cannot_expand_capability_scope(self):
+        agent = chat_service.MultiAgentOrchestrator.__new__(chat_service.MultiAgentOrchestrator)
+        response = self._response([
+            {"documentId": 99, "documentName": "forbidden", "pageNumber": 1, "text": "no"},
+        ])
+        with patch("app.services.chat_service.urllib.request.urlopen", return_value=response):
+            with self.assertRaisesRegex(RuntimeError, "Dịch vụ AI"):
+                agent.fetch_pages(self._request(), [1])
+
+    def test_incomplete_requested_range_does_not_supply_partial_context(self):
+        agent = chat_service.MultiAgentOrchestrator.__new__(chat_service.MultiAgentOrchestrator)
+        response = self._response([
+            {"documentId": 1, "documentName": "first", "pageNumber": 2, "text": "two"},
+        ])
+        with patch("app.services.chat_service.urllib.request.urlopen", return_value=response):
+            self.assertEqual(agent.fetch_pages(self._request(), [1], 2, 3), [])
+
+
+class PipelineContractTests(unittest.TestCase):
+    def test_empty_search_does_not_generate_or_evaluate(self):
+        with patch.object(chat_service, "MultiAgentOrchestrator") as factory:
+            agent = factory.return_value
+            agent.route_agent.return_value = ("RAG", DEFAULT_SCOPE)
+            agent.retrieval_agent.return_value = []
+            agent.fetch_pages.return_value = []
+            response = chat_service.generate_chat_response(ChatRequest(
+                question="Explain this", history=[], space_id=3, document_ids=[1],
+                document_names={1: "source"}, use_document_page_api=True,
+            ))
+            self.assertFalse(response.answerFound)
+            agent.synthesis_agent.assert_not_called()
+            agent.evaluator_agent.assert_not_called()
+
+    def test_targeted_comparison_retries_when_one_document_is_uncited(self):
+        sources = [page(1, "First"), page(1, "Second", 2, "Second.pdf")]
+        scope = document_scope(extent="multiple")
+        request = ChatRequest(question="Compare these files", history=[], document_ids=[1, 2],
+                              document_scope_explicit=True, use_document_page_api=True)
+        for repaired in (True, False):
+            with (
+                self.subTest(repaired=repaired),
+                patch.object(chat_service, "get_client"),
+                patch.object(chat_service.MultiAgentOrchestrator, "route_agent", return_value=("RAG", scope)),
+                patch.object(chat_service.MultiAgentOrchestrator, "retrieval_agent", return_value=sources),
+                patch.object(chat_service.MultiAgentOrchestrator, "fetch_pages") as fetch,
+                patch.object(chat_service.MultiAgentOrchestrator, "evaluator_agent", return_value=chat_service.EvaluationSchema(
+                    is_faithful=True, score=1.0, hallucinations=[],
+                )) as evaluate,
+                patch.object(chat_service.MultiAgentOrchestrator, "synthesis_agent") as synthesize,
+            ):
+                first, second = ({**item, "quote": item["text"]} for item in sources)
+                synthesize.side_effect = [
+                    {"answer": "Comparison", "citations": [first]},
+                    {"answer": "Comparison", "citations": [first, second] if repaired else [first]},
+                ]
+                response = chat_service.generate_chat_response(request)
+                self.assertEqual(response.answerFound, repaired)
+                self.assertEqual(len(response.citations), 2 if repaired else 0)
+                self.assertEqual(synthesize.call_count, 2)
+                self.assertIs(synthesize.call_args_list[0].args[1], synthesize.call_args_list[1].args[1])
+                self.assertIn("[2]", synthesize.call_args.kwargs["validation_reason"])
+                self.assertEqual(evaluate.call_count, int(repaired))
+                fetch.assert_not_called()
+
+    def test_metadata_uses_one_retry_budget_for_citations_and_evaluator(self):
+        from app.core.chat_logging import ChatLog, active_chat_log
+        from time import perf_counter
+        from loguru import logger
+
+        source = page(1, "Source")
+        citation = {**source, "quote": "Source"}
+        valid = {"answer": "Answer", "citations": [citation], "hasSufficientInfo": True}
+        invalid = {**valid, "citations": []}
+        rejected = chat_service.EvaluationSchema(
+            is_faithful=False, score=0.4, hallucinations=["Private evaluator feedback"],
+        )
+        accepted = chat_service.EvaluationSchema(is_faithful=True, score=0.9, hallucinations=[])
+        for first, verdicts, found, evaluations in (
+            (valid, [rejected, accepted], True, 2),
+            (valid, [rejected, rejected], False, 2),
+            (invalid, [rejected], False, 1),
+        ):
+            with (
+                self.subTest(first=first, found=found, evaluations=evaluations),
+                patch.object(chat_service, "get_client"),
+                patch.object(chat_service.MultiAgentOrchestrator, "route_agent",
+                             return_value=("RAG", document_scope())),
+                patch.object(chat_service.MultiAgentOrchestrator, "retrieval_agent",
+                             return_value=[source]) as retrieval,
+                patch.object(chat_service.MultiAgentOrchestrator, "synthesis_agent",
+                             side_effect=[first, valid]) as synthesis,
+                patch.object(chat_service.MultiAgentOrchestrator, "evaluator_agent",
+                             side_effect=verdicts) as evaluator,
+            ):
+                lines = []
+                sink = logger.add(lambda message: lines.append(message.record["message"]))
+                token = active_chat_log.set(ChatLog("retry-test", perf_counter()))
+                try:
+                    result = chat_service.generate_chat_response(ChatRequest(
+                        question="Explain the source", history=[], document_ids=[1],
+                        use_document_page_api=True,
+                    ))
+                finally:
+                    active_chat_log.reset(token)
+                    logger.remove(sink)
+                self.assertEqual(result.answerFound, found)
+                self.assertEqual(len(result.citations), int(found))
+                retrieval.assert_called_once()
+                self.assertEqual(synthesis.call_count, 2)
+                self.assertEqual(evaluator.call_count, evaluations)
+                self.assertEqual(synthesis.call_args_list[0].args, synthesis.call_args_list[1].args)
+                if first is valid:
+                    self.assertEqual(synthesis.call_args.kwargs["validation_reason"], "Private evaluator feedback")
+                    self.assertTrue(any("chat.retry" in line and "evaluator_unsupported" in line for line in lines))
+                self.assertFalse(any("Private evaluator feedback" in line for line in lines))
+
+    def test_blank_pages_and_insufficient_synthesis_stop_without_evaluation(self):
+        for text, synthesis_calls in (("   ", 0), ("Available", 1)):
+            with (
+                self.subTest(text=text),
+                patch.object(chat_service, "get_client"),
+                patch.object(chat_service.MultiAgentOrchestrator, "route_agent", return_value=(
+                    "RAG", document_scope(mode="page", first_page=1),
+                )),
+                patch.object(chat_service.MultiAgentOrchestrator, "fetch_pages", return_value=[page(1, text)]),
+                patch.object(chat_service.MultiAgentOrchestrator, "synthesis_agent",
+                             return_value={"hasSufficientInfo": False}) as synthesis,
+                patch.object(chat_service.MultiAgentOrchestrator, "evaluator_agent") as evaluator,
+            ):
+                result = chat_service.generate_chat_response(ChatRequest(
+                    question="Explain page 1", history=[], document_ids=[1], use_document_page_api=True,
+                ))
+                self.assertFalse(result.answerFound)
+                self.assertEqual(result.citations, [])
+                self.assertEqual(synthesis.call_count, synthesis_calls)
+                evaluator.assert_not_called()
+
+    def test_hybrid_retrieval_failure_is_a_processing_error(self):
+        request = ChatRequest(question="Find a detail", history=[], space_id=1, document_ids=[1],
+                              use_document_page_api=True)
+        with (
+            patch.object(chat_service, "get_client"),
+            patch.object(chat_service.MultiAgentOrchestrator, "retrieval_agent", side_effect=RuntimeError),
+            patch.object(chat_service.MultiAgentOrchestrator, "route_agent", return_value=(
+                "RAG", document_scope(),
+            )),
+            patch.object(chat_service.MultiAgentOrchestrator, "synthesis_agent") as synthesize,
+            self.assertRaises(RuntimeError),
+        ):
+            chat_service.generate_chat_response(request)
+        synthesize.assert_not_called()
+
+    def test_invalid_page_plan_clarifies_before_fetching(self):
+        request = ChatRequest(question="Explain page range", history=[], document_ids=[1],
+                              use_document_page_api=True)
+        for first, last in ((0, 2), (5, 2), (None, 2)):
+            with (
+                self.subTest(first=first, last=last),
+                patch.object(chat_service, "get_client"),
+                patch.object(chat_service.MultiAgentOrchestrator, "route_agent", return_value=(
+                    "RAG", document_scope(mode="page", first_page=first, last_page=last),
+                )),
+                patch.object(chat_service.MultiAgentOrchestrator, "fetch_pages") as fetch,
+            ):
+                response = chat_service.generate_chat_response(request)
+                self.assertFalse(response.answerFound)
+                fetch.assert_not_called()
+
+    def test_rollback_uses_legacy_pipeline(self):
+        from app.services import legacy_chat_service
+        with patch.object(legacy_chat_service, "generate_chat_response") as legacy:
+            request = ChatRequest(question="Hello", history=[], use_document_page_api=False)
+            self.assertIs(chat_service.generate_chat_response(request), legacy.return_value)
+            legacy.assert_called_once_with(request)

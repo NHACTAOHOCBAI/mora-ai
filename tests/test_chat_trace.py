@@ -96,7 +96,7 @@ class ChatTraceTests(unittest.TestCase):
         self.assertEqual({"expectedLast": 398, "truncated": True}, sender.call_args.args[0][-1]["data"])
 
     def test_missing_plan_uses_the_same_verified_rag_path(self):
-        request = ChatRequest(question="CPU", history=[], document_ids=[60], context=[
+        request = ChatRequest(question="CPU", history=[], document_ids=[60], use_document_page_api=True, context=[
             {"documentId": 60, "documentName": "Slide.pdf", "pageNumber": 9, "text": "CPU xử lý ngắt"},
         ])
         agent = chat_service.MultiAgentOrchestrator
@@ -110,7 +110,10 @@ class ChatTraceTests(unittest.TestCase):
                     {"documentId": 60, "pageNumber": 9, "quote": "CPU xử lý ngắt"},
                 ],
             }),
-            patch.object(agent, "evaluator_agent", return_value=(True, 1.0)),
+            patch.object(agent, "fetch_pages", return_value=[page.model_dump() for page in request.context]),
+            patch.object(agent, "evaluator_agent", return_value=chat_service.EvaluationSchema(
+                is_faithful=True, score=1.0, hallucinations=[],
+            )),
         ):
             with chat_trace.capture_chat_trace(uuid4(), True):
                 self.assertTrue(chat_service.generate_chat_response(request).answerFound)

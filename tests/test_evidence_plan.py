@@ -199,7 +199,7 @@ class EvidencePlanTests(unittest.TestCase):
         ):
             result = chat_service.generate_chat_response(ChatRequest(
                 question="Compare SJF and Round Robin", history=[], document_ids=[1],
-                document_names={1: "Slide 1.pdf"},
+                document_names={1: "Slide 1.pdf"}, use_document_page_api=True,
             ))
         self.assertTrue(result.answerFound)
         self.assertEqual([12, 19], [citation.pageNumber for citation in result.citations])

@@ -16,6 +16,7 @@ class ChatHistoryItem(BaseModel):
 class ChatRequest(BaseModel):
     request_id: UUID | None = None
     trace_enabled: bool = False
+    progress_id: UUID | None = None
     question: str
     context: Optional[List[ChatContextItem]] = []
     history: List[ChatHistoryItem]
@@ -28,6 +29,10 @@ class ChatRequest(BaseModel):
     documentIds: Optional[List[int]] = None
     document_scope_explicit: bool = False
     document_names: dict[int, str] = Field(default_factory=dict)
+    # New (metadata-only) contract. `context` remains for the rollback path.
+    user_id: Optional[int] = None
+    page_access_token: Optional[str] = None
+    use_document_page_api: bool = False
 
 class Citation(BaseModel):
     pageNumber: int

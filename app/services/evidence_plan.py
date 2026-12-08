@@ -181,7 +181,7 @@ def _read_sources(client, model, task, pages, budget):
 
 
 def execute_plan(client, model, question, plan, scope, catalog, pages, explicit, search, *,
-                 started_at=None, index_available=True):
+                 started_at=None, index_available=True, fetch_pages=None):
     started = time.perf_counter()
     result = EvidenceResult()
     if plan.clarification_kind == "subject" and plan.clarification and plan.clarification.strip():
@@ -204,10 +204,22 @@ def execute_plan(client, model, question, plan, scope, catalog, pages, explicit,
     if not plan.tasks and not question.strip():
         return result
     allowed = {doc_id: catalog[doc_id] for doc_id in ids}
+    if scope.extent in ("multiple", "all"):
+        result.required_documents.update(ids)
     pages = sorted(
         (page for page in pages if page["documentId"] in allowed),
         key=lambda page: (page["documentId"], page["pageNumber"]),
     )
+    fetched = {}
+
+    def load_pages(task_catalog, first=None, last=None):
+        if fetch_pages is None:
+            return [page for page in pages if page["documentId"] in task_catalog]
+        key = (tuple(task_catalog), first, last)
+        if key not in fetched:
+            fetched[key] = fetch_pages(list(task_catalog), first, last)
+        return fetched[key]
+
     budget = ReadBudget((started_at if started_at is not None else time.monotonic()) + RETRIEVAL_SECONDS)
     seen = set()
     hit_read_limit = False
@@ -243,11 +255,11 @@ def execute_plan(client, model, question, plan, scope, catalog, pages, explicit,
                         result.terminal_branch = True
                         return result
                     task_catalog = {doc_id: allowed[doc_id] for doc_id in task_ids}
-                task_pages = [page for page in pages if page["documentId"] in task_catalog]
                 page_bounded = scope.mode == "page" or scope.first_page is not None
                 ordered_read = task.action == "read" or page_bounded or (scope.mode == "overview" and round_number == 1)
                 sources, limitation = [], None
                 if task.section and not page_bounded:
+                    task_pages = load_pages(task_catalog)
                     trace_branch(dispatch_step, "section")
                     matches = trace_call("section", lambda: _section_pages(task_pages, task.section),
                                          lambda result: {"count": len(result)}, section=task.section, round=round_number)
@@ -269,6 +281,8 @@ def execute_plan(client, model, question, plan, scope, catalog, pages, explicit,
                         update={"documents": [], "document_count": None, "extent": extent},
                     )
                     trace_branch(dispatch_step, "page_scope")
+                    _, notice = select_pages(read_scope, task_catalog, [], explicit or bool(task.documents or scope.documents))
+                    task_pages = [] if notice else load_pages(task_catalog, scope.first_page, scope.last_page)
                     selected, notice = trace_call(
                         "page_scope",
                         lambda: select_pages(read_scope, task_catalog, task_pages, explicit or bool(task.documents or scope.documents)),
@@ -286,7 +300,8 @@ def execute_plan(client, model, question, plan, scope, catalog, pages, explicit,
                         result.required_documents.update(page["documentId"] for page in selected)
                 else:
                     trace_branch(dispatch_step, "search")
-                    sources = _trace_search(search, task, task_catalog, task_pages, round_number, index_available)
+                    sources = _trace_search(search, task, task_catalog, lambda: load_pages(task_catalog),
+                                             round_number, index_available)
 
                 kept = 0
                 for source in sources:
@@ -383,6 +398,7 @@ def _trace_search(search, task, catalog, pages, round_number, index_available):
     with trace_step("search", query=task.query, round=round_number, documentIds=list(catalog)) as trace:
         sources = search(task.query, list(catalog))
         if not sources:
+            pages = pages() if callable(pages) else pages
             trace.branch("keywords", reason="index_empty" if index_available else "index_unavailable")
             sources = trace_call("keywords", lambda: _search_saved_pages(task.query, pages),
                                  lambda result: {"count": len(result), "sources": trace_sources(result)},

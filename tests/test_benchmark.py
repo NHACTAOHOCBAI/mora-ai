@@ -19,7 +19,7 @@ class TraceTests(unittest.TestCase):
         trace = {"errors": []}
         token = execution_trace.set(trace)
         try:
-            with patch("app.services.chat_service.MultiAgentOrchestrator") as factory:
+            with patch("app.services.legacy_chat_service.MultiAgentOrchestrator") as factory:
                 agent = factory.return_value
                 agent.route_agent.return_value = (intent, DEFAULT_SCOPE)
                 agent.retrieval_agent.return_value = [
@@ -32,7 +32,7 @@ class TraceTests(unittest.TestCase):
                     "answer": "answer", "hasSufficientInfo": sufficient,
                     "citations": [{"documentId": 1, "pageNumber": 3, "quote": "first"}],
                 }
-                agent.evaluator_agent.return_value = (False, None) if unavailable else (faithful, 0.9)
+                agent.evaluator_agent.return_value = (False, None) if unavailable else (faithful, 0.9 if faithful else 0.1)
                 if verdicts is not None:
                     agent.evaluator_agent.side_effect = verdicts
                 agent.general_chat_agent.return_value = ("general", "prompt")
@@ -54,7 +54,7 @@ class TraceTests(unittest.TestCase):
              ["retrieving", "writing", "checking", "rewriting", "checking"]),
             ({"no_context": True}, ["retrieving"]),
         ):
-            with self.subTest(options=options), patch("app.services.chat_service.report_progress") as report:
+            with self.subTest(options=options), patch("app.services.legacy_chat_service.report_progress") as report:
                 self.run_pipeline(request_id=request_id, **options)
                 self.assertEqual(report.call_args_list, [call(request_id, stage) for stage in stages])
 
@@ -127,7 +127,7 @@ class TraceTests(unittest.TestCase):
         provider_error.status_code = 429
         trace = {"errors": []}; token = execution_trace.set(trace)
         try:
-            with patch("app.services.chat_service.get_client"), patch("app.services.chat_service.generate", side_effect=provider_error):
+            with patch("app.services.legacy_chat_service.get_client"), patch("app.services.legacy_chat_service.generate", side_effect=provider_error):
                 with self.assertRaises(RuntimeError):
                     generate_chat_response(ChatRequest(question="question", history=[]))
         finally:
@@ -181,28 +181,27 @@ class TraceTests(unittest.TestCase):
 
 class EvaluatorTests(unittest.TestCase):
     def test_benchmark_qc_unavailable_is_recorded_as_error(self):
-        from app.services.chat_service import MultiAgentOrchestrator
+        from app.services.legacy_chat_service import MultiAgentOrchestrator
         error = RuntimeError('Provider {"error":"private"}')
         error.status_code = 503
         trace = {"errors": []}; token = execution_trace.set(trace)
         try:
-            with patch("app.services.chat_service.get_client"), patch("app.services.chat_service.generate", side_effect=error):
-                result = MultiAgentOrchestrator().evaluator_agent("answer", [{"text": "context"}])
+            with patch("app.services.legacy_chat_service.get_client"), patch("app.services.legacy_chat_service.generate", side_effect=error):
+                self.assertEqual(MultiAgentOrchestrator().evaluator_agent("answer", [{"text": "context"}]), (False, None))
         finally:
             execution_trace.reset(token)
-        self.assertEqual(result, (False, None))
         self.assertEqual(trace["errors"][0]["httpStatus"], 503)
         self.assertNotIn("private", str(trace))
 
     def test_normal_chat_does_not_pass_when_qc_unavailable(self):
-        from app.services.chat_service import MultiAgentOrchestrator
-        with patch("app.services.chat_service.get_client"), patch("app.services.chat_service.generate", side_effect=RuntimeError("failed")):
+        from app.services.legacy_chat_service import MultiAgentOrchestrator
+        with patch("app.services.legacy_chat_service.get_client"), patch("app.services.legacy_chat_service.generate", side_effect=RuntimeError("failed")):
             with self.assertRaises(RuntimeError):
                 MultiAgentOrchestrator().evaluator_agent("answer", [{"text": "context"}])
 
     def test_incomplete_evaluation_is_not_a_default_pass(self):
-        from app.services.chat_service import MultiAgentOrchestrator
-        with patch("app.services.chat_service.get_client"), patch("app.services.chat_service.generate", return_value='{}'):
+        from app.services.legacy_chat_service import MultiAgentOrchestrator
+        with patch("app.services.legacy_chat_service.get_client"), patch("app.services.legacy_chat_service.generate", return_value='{}'):
             with self.assertRaises(Exception):
                 MultiAgentOrchestrator().evaluator_agent("answer", [{"text": "context"}])
 
@@ -254,7 +253,7 @@ class JudgeTests(unittest.IsolatedAsyncioTestCase):
             }
             return response_model(**payload[name])
         request = ScoreSample(question="q", referenceAnswer="reference", trace={"response": {"answer": "answer"}, "pipeline": {"contexts": [{"text": "context"}]}}, config={"judgeModel": "gpt-5-mini", "judgeEmbeddingModel": "text-embedding-3-small"})
-        with patch("app.services.benchmark_service.verify_config"), patch.object(settings, "benchmark_judge_api_key", "test"), patch.object(ResponsesJudge, "agenerate", generate), patch.object(OpenAIEmbeddings, "aembed_text", AsyncMock(return_value=[1., 0.])), patch.object(OpenAIEmbeddings, "aembed_texts", AsyncMock(return_value=[[1., 0.]] * 3)):
+        with patch("app.services.benchmark_service.verify_config"), patch("app.services.benchmark_service.refresh_runtime_config"), patch.object(settings, "benchmark_judge_api_key", "test"), patch.object(ResponsesJudge, "agenerate", generate), patch.object(OpenAIEmbeddings, "aembed_text", AsyncMock(return_value=[1., 0.])), patch.object(OpenAIEmbeddings, "aembed_texts", AsyncMock(return_value=[[1., 0.]] * 3)):
             result = await score(request)
         for metric in result.values():
             self.assertEqual(metric["status"], "ok", metric)
@@ -272,7 +271,7 @@ class JudgeTests(unittest.IsolatedAsyncioTestCase):
         from app.services.benchmark_judge import ResponsesJudge
         from app.core.config import settings
         request = ScoreSample(question="q", referenceAnswer="reference", trace={"response": {"answer": "answer"}, "pipeline": {"contexts": []}}, config={"judgeModel": "gpt-5-mini", "judgeEmbeddingModel": "text-embedding-3-small"})
-        with patch("app.services.benchmark_service.verify_config"), patch.object(settings, "benchmark_judge_api_key", "test"), patch.object(ResponsesJudge, "agenerate", AsyncMock(side_effect=RuntimeError("secret"))):
+        with patch("app.services.benchmark_service.verify_config"), patch("app.services.benchmark_service.refresh_runtime_config"), patch.object(settings, "benchmark_judge_api_key", "test"), patch.object(ResponsesJudge, "agenerate", AsyncMock(side_effect=RuntimeError("secret"))):
             result = await score(request)
         self.assertEqual(result["contextPrecision"]["value"], 0)
         self.assertEqual(result["faithfulness"]["status"], "not_applicable")
@@ -288,7 +287,7 @@ class ApiTests(unittest.TestCase):
         from app.api.v1.endpoints.benchmark import router
         from app.core.config import settings
         app = FastAPI(); app.include_router(router)
-        with TestClient(app) as client, patch.object(settings, "openai_api_key", "server-key"), patch("app.services.parser_service.parse_pdf_layout_and_diagrams", return_value=[{"pageNumber": 1, "text": "parsed"}]) as parser:
+        with TestClient(app) as client, patch("app.api.v1.endpoints.benchmark.refresh_runtime_config"), patch.object(settings, "openai_api_key", "server-key"), patch("app.services.parser_service.parse_pdf_layout_and_diagrams", return_value=[{"pageNumber": 1, "text": "parsed"}]) as parser:
             response = client.post("/internal/benchmarks/parse", files={"file": ("source.pdf", b"pdf", "application/pdf")}, data={"api_key": "client-key", "parser_model": "client-model"})
             self.assertEqual(response.status_code, 200)
             parser.assert_called_once_with(b"pdf")
@@ -303,7 +302,7 @@ class ApiTests(unittest.TestCase):
         fake = SimpleNamespace(IndexRequest=lambda **kw: SimpleNamespace(**kw), index_endpoint=index)
         app = FastAPI(); app.include_router(router)
         body = {"documentId": 1, "spaceId": 2, "documentName": "source.pdf", "pages": [{"pageNumber": 1, "text": "parsed"}]}
-        with TestClient(app) as client, patch.object(settings, "openai_api_key", "server-key"), patch.dict(sys.modules, {"app.api.v1.endpoints.index": fake}):
+        with TestClient(app) as client, patch("app.api.v1.endpoints.benchmark.refresh_runtime_config"), patch.object(settings, "openai_api_key", "server-key"), patch.dict(sys.modules, {"app.api.v1.endpoints.index": fake}):
             self.assertEqual(client.post("/internal/benchmarks/index", json=body).status_code, 200)
             self.assertFalse(hasattr(index.call_args.args[0], "apiKey"))
             self.assertEqual(client.post("/internal/benchmarks/index", json={**body, "apiKey": "client-key"}).status_code, 422)
