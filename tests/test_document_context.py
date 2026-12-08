@@ -181,26 +181,14 @@ class PipelineContractTests(unittest.TestCase):
             agent.synthesis_agent.assert_not_called()
             agent.evaluator_agent.assert_not_called()
 
-    def test_summary_only_rewrite_and_trace_privacy(self):
-        from app.core.execution_trace import execution_trace
-        trace = {}
-        token = execution_trace.set(trace)
-        try:
-            with (
-                patch.object(chat_service, "generate", return_value='{"query":"deadlock"}') as generate,
-                patch.object(chat_service.settings, "chat_trace_include_questions", False),
-            ):
-                result = chat_service.rewrite_retrieval_query(
-                    Mock(), "model", "Explain it", [], "Discussion about deadlocks",
-                )
-                self.assertEqual(result.query, "deadlock")
-                self.assertEqual(result.original, "Explain it")
-                self.assertEqual(json.loads(generate.call_args.args[2])["summary"], "Discussion about deadlocks")
-                self.assertEqual(trace["normalization"]["status"], "rewritten")
-                self.assertNotIn("original", trace["normalization"])
-                self.assertNotIn("normalized", trace["normalization"])
-        finally:
-            execution_trace.reset(token)
+    def test_summary_only_rewrite(self):
+        with patch.object(chat_service, "generate", return_value='{"query":"deadlock"}') as generate:
+            result = chat_service.rewrite_retrieval_query(
+                Mock(), "model", "Explain it", [], "Discussion about deadlocks",
+            )
+        self.assertEqual(result.query, "deadlock")
+        self.assertEqual(result.original, "Explain it")
+        self.assertEqual(json.loads(generate.call_args.args[2])["summary"], "Discussion about deadlocks")
 
     def test_targeted_comparison_retries_when_one_document_is_uncited(self):
         sources = [page(1, "First"), page(1, "Second", 2, "Second.pdf")]

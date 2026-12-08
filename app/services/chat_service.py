@@ -14,7 +14,6 @@ from app.core.chat_progress import report_progress
 from app.services.document_context import (
     DEFAULT_SCOPE, DocumentScope, authorized_catalog, verified_citations,
 )
-from app.core.execution_trace import event, failure
 from app.schemas.chat import ChatRequest, ChatResponse, Citation, ChatSummarizeRequest, ChatSummarizeResponse
 
 
@@ -153,14 +152,8 @@ def rewrite_retrieval_query(client, model, question, history, chat_summary="") -
                 reason = "resolved_from_conversation"
         except Exception as error:
             reason = type(error).__name__
-            failure("rag_query_rewrite", error)
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
     normalized = NormalizedQuestion(original=question, query=query, status=status, reason=reason)
-    details = {"status": status, "reason": reason, "elapsedMs": elapsed_ms}
-    if settings.chat_trace_include_questions:
-        details.update(original=question[:500], normalized=query[:500])
-    event("normalization", **details)
-    event("retrieval", queryRewrite=status, queryRewriteMs=elapsed_ms)
     if chat_log := active_chat_log.get():
         chat_log.emit("query_rewrite", stage="normalization", outcome=status, reason=reason,
                       step_ms=elapsed_ms, **chat_log.previews(normalized_question=query))
@@ -249,8 +242,7 @@ class MultiAgentOrchestrator:
                 return "CLARIFY", DEFAULT_SCOPE
             scope = DocumentScope.model_validate(result["document_scope"]) if result.get("document_scope") else DEFAULT_SCOPE
             return intent, scope
-        except Exception as error:
-            failure("router", error)
+        except Exception:
             raise RuntimeError(AI_ERROR) from None
 
     def retrieval_agent(
@@ -267,7 +259,6 @@ class MultiAgentOrchestrator:
                     document_ids=document_ids,
                 )
                 if retrieved_chunks:
-                    event("retrieval", contextSource="hybrid")
                     mapped_context = []
                     for c in retrieved_chunks:
                         if c.get("documentId") not in document_ids:
@@ -283,13 +274,11 @@ class MultiAgentOrchestrator:
                     if chat_log:
                         chat_log.emit("context", source="hybrid", context_count=len(mapped_context), unit="chunks")
                     return mapped_context
-                event("retrieval", contextSource="hybrid", reason="NO_RETRIEVAL_RESULT")
                 if chat_log:
                     chat_log.emit("context", source="hybrid", context_count=0, unit="chunks",
                                   outcome="empty", reason="NO_RETRIEVAL_RESULT")
                 return []
-            except Exception as error:
-                failure("retrieval", error)
+            except Exception:
                 raise RuntimeError(AI_ERROR) from None
 
         if document_ids == []:
@@ -352,8 +341,7 @@ class MultiAgentOrchestrator:
             elif set(document_ids) != {item["documentId"] for item in normalized}:
                 return []
             return normalized
-        except (urllib.error.URLError, urllib.error.HTTPError, ValueError, json.JSONDecodeError) as error:
-            failure("page_fetch", error)
+        except (urllib.error.URLError, urllib.error.HTTPError, ValueError, json.JSONDecodeError):
             raise RuntimeError(AI_ERROR) from None
 
     def general_chat_agent(self, question: str, chat_summary: str, history: List[dict]) -> Tuple[str, str]:
@@ -374,8 +362,7 @@ class MultiAgentOrchestrator:
         try:
             response = generate(self.client, self.chat_model, prompt, system_instruction, operation="chat_generation")
             return response, system_instruction + "\n\n" + prompt
-        except Exception as error:
-            failure("general", error)
+        except Exception:
             raise RuntimeError(AI_ERROR) from None
 
     def synthesis_agent(self, question: str, context: List[dict], chat_summary: str, history: List[dict], validation_reason: str | None = None) -> dict:
@@ -416,11 +403,9 @@ class MultiAgentOrchestrator:
                 return {}
             result["promptSent"] = system_instruction + "\n\n" + prompt
             return result
-        except (json.JSONDecodeError, ValidationError) as error:
-            failure("synthesis_format", error)
+        except (json.JSONDecodeError, ValidationError):
             return {}
-        except Exception as error:
-            failure("synthesis", error)
+        except Exception:
             raise RuntimeError(AI_ERROR) from None
 
     def validate_answer(self, answer, citations, context, required_documents, progress_id):
@@ -478,8 +463,7 @@ class MultiAgentOrchestrator:
         try:
             response = generate(self.client, self.evaluator_model, prompt, system_instruction, EvaluationSchema, operation="rag_evaluation")
             return EvaluationSchema.model_validate_json(response)
-        except Exception as error:
-            failure("evaluator", error)
+        except Exception:
             raise RuntimeError(AI_ERROR) from None
 
 
@@ -489,7 +473,6 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
         # retrieval and validation behavior, to the prior implementation.
         from app.services.legacy_chat_service import generate_chat_response as legacy_chat
         return legacy_chat(request)
-    t_start = time.perf_counter()
     chat_log = active_chat_log.get()
     orchestrator = MultiAgentOrchestrator()
 
@@ -548,8 +531,6 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
             filtered_context = orchestrator.fetch_pages(
                 request, plan.document_ids, plan.first_page, plan.last_page,
             )
-            if filtered_context:
-                event("retrieval", contextSource="ordered_pages")
             if chat_log:
                 chat_log.emit("context", source="ordered_pages" if filtered_context else "none",
                               context_count=len(filtered_context), unit="pages")
@@ -656,12 +637,6 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
         for item in unique_citations.values()
     ]
         
-    event("pipeline", intent=intent, plan=plan.model_dump(), retrievalMode=plan.mode if plan.mode in {"TARGETED", "OVERVIEW", "PAGE_RANGE"} else None,
-          fallback=False, insufficientReason=insufficient_reason,
-          qcStatus=qc_status, contexts=filtered_context, synthesisAttempts=attempts_count,
-          timings={"totalMs": (time.perf_counter() - t_start) * 1000,
-                   "routerMs": t_router * 1000, "retrievalMs": t_retrieval * 1000,
-                   "synthesisMs": t_synthesis_total * 1000, "evaluatorMs": t_eval_total * 1000})
     response = ChatResponse(
         answerFound=plan.mode == "GENERAL" or is_rag_success,
         answer=answer,

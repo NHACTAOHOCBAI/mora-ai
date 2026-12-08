@@ -2,7 +2,7 @@ from time import perf_counter
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
-from openai import OpenAI, OpenAIError
+from openai import OpenAIError
 from app.schemas.chat import ChatRequest, ChatResponse, ChatSummarizeRequest, ChatSummarizeResponse
 from app.services.chat_service import generate_chat_response, generate_chat_summary
 from app.services.openai_service import AI_ERROR, AI_CONFIGURATION_ERROR, get_client
@@ -36,8 +36,6 @@ def validate_runtime_configuration():
 
     configs = [
         ("Chat", client, [settings.openai_model, settings.openai_parser_model, settings.openai_embedding_model]),
-        ("Benchmark", OpenAI(api_key=settings.benchmark_judge_api_key.strip(), timeout=settings.openai_timeout,
-                               max_retries=0), [settings.benchmark_judge_model, settings.benchmark_judge_embedding_model]),
     ]
     for name, provider, models in configs:
         try:
