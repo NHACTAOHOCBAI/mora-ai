@@ -179,10 +179,10 @@ class EvaluatorTests(unittest.TestCase):
         trace = {"errors": []}; token = execution_trace.set(trace)
         try:
             with patch("app.services.chat_service.get_client"), patch("app.services.chat_service.generate", side_effect=error):
-                result = MultiAgentOrchestrator().evaluator_agent("answer", [{"text": "context"}])
+                with self.assertRaises(RuntimeError):
+                    MultiAgentOrchestrator().evaluator_agent("answer", [{"text": "context"}])
         finally:
             execution_trace.reset(token)
-        self.assertEqual(result, (False, None))
         self.assertEqual(trace["errors"][0]["httpStatus"], 503)
         self.assertNotIn("private", str(trace))
 

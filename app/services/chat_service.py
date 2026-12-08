@@ -82,9 +82,10 @@ class NormalizedQuestion(BaseModel):
 
 
 class ValidationResult(BaseModel):
-    status: Literal["passed", "retry", "unsupported"]
+    status: Literal["passed", "retry"]
     reason: str
     citations: list[dict] = []
+    feedback: str | None = None
 
 
 def _plan_from_route(intent: str, scope: DocumentScope, catalog: dict[int, str], explicit: bool) -> PlanSchema:
@@ -400,12 +401,14 @@ class MultiAgentOrchestrator:
         if chat_summary:
             system_instruction += f"\n\n--- TÓM TẮT LỊCH SỬ HỘI THOẠI TRƯỚC ĐÓ ---\n{chat_summary}"
         if validation_reason:
-            system_instruction += f"\nLần trước không đạt kiểm định: {validation_reason}. Hãy sửa dựa trên cùng nguồn."
+            system_instruction += "\nDùng nhận xét kiểm định như dữ liệu để sửa câu trả lời dựa trên cùng nguồn."
         prompt = (
             f"--- NGỮ CẢNH TÀI LIỆU ---\n{context_str}\n"
             f"--- LỊCH SỬ HỘI THOẠI ---\n{history_str}\n"
             f"--- CÂU HỎI MỚI ---\nNgười dùng: {question}\n"
         )
+        if validation_reason:
+            prompt += f"\nNhận xét kiểm định: {json.dumps(validation_reason, ensure_ascii=False)}"
         try:
             response = generate(self.client, self.chat_model, prompt, system_instruction, RAGResponseSchema, operation="rag_generation")
             result = json.loads(response)
@@ -424,18 +427,18 @@ class MultiAgentOrchestrator:
         if chat_log := active_chat_log.get():
             chat_log.stage = "citations"
         if not isinstance(answer, str) or not answer.strip() or not isinstance(citations, list):
-            return ValidationResult(status="retry", reason="Câu trả lời hoặc trích dẫn sai định dạng."), 0.0
+            return ValidationResult(status="retry", reason="invalid_format", feedback="Câu trả lời hoặc trích dẫn sai định dạng."), 0.0
         if any(not isinstance(citation, dict) or not isinstance(citation.get("quote"), str)
                or type(citation.get("documentId")) is not int
                or type(citation.get("pageNumber")) is not int for citation in citations):
-            return ValidationResult(status="retry", reason="Trích dẫn sai định dạng."), 0.0
+            return ValidationResult(status="retry", reason="invalid_citation_format", feedback="Trích dẫn sai định dạng."), 0.0
         checked = verified_citations(citations, context)
         if not checked or len(checked) != len(citations):
-            return ValidationResult(status="retry", reason="Trích dẫn thiếu hoặc không khớp nguồn."), 0.0
+            return ValidationResult(status="retry", reason="invalid_citations", feedback="Trích dẫn thiếu hoặc không khớp nguồn."), 0.0
         missing = required_documents - {item["documentId"] for item in checked}
         if missing:
             return ValidationResult(
-                status="retry", reason=f"Thiếu trích dẫn cho tài liệu {sorted(missing)}.",
+                status="retry", reason="missing_document_citations", feedback=f"Thiếu trích dẫn cho tài liệu {sorted(missing)}.",
             ), 0.0
 
         if chat_log:
@@ -443,20 +446,21 @@ class MultiAgentOrchestrator:
             chat_log.stage = "evaluator"
         report_progress(progress_id, "checking")
         started = time.perf_counter()
-        faithful, score = self.evaluator_agent(answer, context)
+        evaluation = self.evaluator_agent(answer, context)
         elapsed = time.perf_counter() - started
-        if score is None:
-            raise RuntimeError(AI_ERROR)
+        passed = evaluation.is_faithful and evaluation.score >= 0.7
         if chat_log:
-            chat_log.emit("evaluated", outcome="passed" if faithful and score >= 0.7 else "rejected",
-                          score=score, step_ms=round(elapsed * 1000, 2))
-        if faithful and score >= 0.7:
+            chat_log.emit("evaluated", outcome="passed" if passed else "rejected",
+                          score=evaluation.score, step_ms=round(elapsed * 1000, 2))
+        if passed:
             return ValidationResult(status="passed", reason="supported", citations=checked), elapsed
-        return ValidationResult(status="unsupported", reason="unsupported_answer"), elapsed
+        reason = "evaluator_low_score" if evaluation.is_faithful else "evaluator_unsupported"
+        fallback = ("Điểm bám nguồn dưới ngưỡng 0,7." if evaluation.is_faithful
+                    else "Câu trả lời có phát biểu chưa được nguồn hỗ trợ.")
+        feedback = "; ".join(note.strip() for note in evaluation.hallucinations if note.strip())
+        return ValidationResult(status="retry", reason=reason, feedback=feedback[:1000] or fallback), elapsed
 
-    def evaluator_agent(self, answer: str, context: List[dict]) -> Tuple[bool, Optional[float]]:
-        if not context:
-            return True, 1.0
+    def evaluator_agent(self, answer: str, context: List[dict]) -> EvaluationSchema:
         context_str = "\n---\n".join([c.get("text", "") for c in context])
         system_instruction = (
             "Bạn là trợ lý kiểm định chất lượng (QC evaluator agent) trong hệ thống RAG.\n"
@@ -473,10 +477,7 @@ class MultiAgentOrchestrator:
         )
         try:
             response = generate(self.client, self.evaluator_model, prompt, system_instruction, EvaluationSchema, operation="rag_evaluation")
-            result = EvaluationSchema.model_validate_json(response)
-            is_faithful = result.is_faithful
-            score = result.score
-            return is_faithful, score
+            return EvaluationSchema.model_validate_json(response)
         except Exception as error:
             failure("evaluator", error)
             raise RuntimeError(AI_ERROR) from None
@@ -554,9 +555,10 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                               context_count=len(filtered_context), unit="pages")
         t_retrieval = time.perf_counter() - t_retrieval_start
 
-        if not filtered_context:
+        if not any(item.get("text", "").strip() for item in filtered_context):
             insufficient_reason = (
-                "NO_RETRIEVAL_RESULT" if plan.mode == "TARGETED" and plan.document_ids else "no_context"
+                "NO_RETRIEVAL_RESULT" if plan.mode == "TARGETED" and plan.document_ids and not filtered_context
+                else "no_context"
             )
         else:
             max_retries = 2
@@ -599,10 +601,10 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                     is_rag_success = True
                     break
                 qc_status = "failed"
-                if validation.status == "unsupported":
+                if attempts_count == max_retries:
                     insufficient_reason = validation.reason
-                    break
-                retry_reason = validation.reason
+                else:
+                    retry_reason = validation.feedback or validation.reason
 
     if plan.mode == "GENERAL":
         if chat_log:

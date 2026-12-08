@@ -214,7 +214,9 @@ class PipelineContractTests(unittest.TestCase):
                 patch.object(chat_service.MultiAgentOrchestrator, "route_agent", return_value=("RAG", scope)),
                 patch.object(chat_service.MultiAgentOrchestrator, "retrieval_agent", return_value=sources),
                 patch.object(chat_service.MultiAgentOrchestrator, "fetch_pages") as fetch,
-                patch.object(chat_service.MultiAgentOrchestrator, "evaluator_agent", return_value=(True, 1.0)) as evaluate,
+                patch.object(chat_service.MultiAgentOrchestrator, "evaluator_agent", return_value=chat_service.EvaluationSchema(
+                    is_faithful=True, score=1.0, hallucinations=[],
+                )) as evaluate,
                 patch.object(chat_service.MultiAgentOrchestrator, "synthesis_agent") as synthesize,
             ):
                 first, second = ({**item, "quote": item["text"]} for item in sources)
@@ -230,6 +232,79 @@ class PipelineContractTests(unittest.TestCase):
                 self.assertIn("[2]", synthesize.call_args.kwargs["validation_reason"])
                 self.assertEqual(evaluate.call_count, int(repaired))
                 fetch.assert_not_called()
+
+    def test_metadata_uses_one_retry_budget_for_citations_and_evaluator(self):
+        from app.core.chat_logging import ChatLog, active_chat_log
+        from time import perf_counter
+        from loguru import logger
+
+        source = page(1, "Source")
+        citation = {**source, "quote": "Source"}
+        valid = {"answer": "Answer", "citations": [citation], "hasSufficientInfo": True}
+        invalid = {**valid, "citations": []}
+        rejected = chat_service.EvaluationSchema(
+            is_faithful=False, score=0.4, hallucinations=["Private evaluator feedback"],
+        )
+        accepted = chat_service.EvaluationSchema(is_faithful=True, score=0.9, hallucinations=[])
+        for first, verdicts, found, evaluations in (
+            (valid, [rejected, accepted], True, 2),
+            (valid, [rejected, rejected], False, 2),
+            (invalid, [rejected], False, 1),
+        ):
+            with (
+                self.subTest(first=first, found=found, evaluations=evaluations),
+                patch.object(chat_service, "get_client"),
+                patch.object(chat_service.MultiAgentOrchestrator, "route_agent",
+                             return_value=("RAG", document_scope())),
+                patch.object(chat_service.MultiAgentOrchestrator, "retrieval_agent",
+                             return_value=[source]) as retrieval,
+                patch.object(chat_service.MultiAgentOrchestrator, "synthesis_agent",
+                             side_effect=[first, valid]) as synthesis,
+                patch.object(chat_service.MultiAgentOrchestrator, "evaluator_agent",
+                             side_effect=verdicts) as evaluator,
+            ):
+                lines = []
+                sink = logger.add(lambda message: lines.append(message.record["message"]))
+                token = active_chat_log.set(ChatLog("retry-test", perf_counter()))
+                try:
+                    result = chat_service.generate_chat_response(ChatRequest(
+                        question="Explain the source", history=[], document_ids=[1],
+                        use_document_page_api=True,
+                    ))
+                finally:
+                    active_chat_log.reset(token)
+                    logger.remove(sink)
+                self.assertEqual(result.answerFound, found)
+                self.assertEqual(len(result.citations), int(found))
+                retrieval.assert_called_once()
+                self.assertEqual(synthesis.call_count, 2)
+                self.assertEqual(evaluator.call_count, evaluations)
+                self.assertEqual(synthesis.call_args_list[0].args, synthesis.call_args_list[1].args)
+                if first is valid:
+                    self.assertEqual(synthesis.call_args.kwargs["validation_reason"], "Private evaluator feedback")
+                    self.assertTrue(any("chat.retry" in line and "evaluator_unsupported" in line for line in lines))
+                self.assertFalse(any("Private evaluator feedback" in line for line in lines))
+
+    def test_blank_pages_and_insufficient_synthesis_stop_without_evaluation(self):
+        for text, synthesis_calls in (("   ", 0), ("Available", 1)):
+            with (
+                self.subTest(text=text),
+                patch.object(chat_service, "get_client"),
+                patch.object(chat_service.MultiAgentOrchestrator, "route_agent", return_value=(
+                    "RAG", document_scope(mode="page", first_page=1),
+                )),
+                patch.object(chat_service.MultiAgentOrchestrator, "fetch_pages", return_value=[page(1, text)]),
+                patch.object(chat_service.MultiAgentOrchestrator, "synthesis_agent",
+                             return_value={"hasSufficientInfo": False}) as synthesis,
+                patch.object(chat_service.MultiAgentOrchestrator, "evaluator_agent") as evaluator,
+            ):
+                result = chat_service.generate_chat_response(ChatRequest(
+                    question="Explain page 1", history=[], document_ids=[1], use_document_page_api=True,
+                ))
+                self.assertFalse(result.answerFound)
+                self.assertEqual(result.citations, [])
+                self.assertEqual(synthesis.call_count, synthesis_calls)
+                evaluator.assert_not_called()
 
     def test_unavailable_hybrid_retrieval_is_a_processing_error(self):
         request = ChatRequest(question="Find a detail", history=[], space_id=1, document_ids=[1],
