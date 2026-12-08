@@ -13,7 +13,6 @@ from typing import Literal
 from pydantic import BaseModel, Field
 from loguru import logger
 
-from app.core.execution_trace import event, failure
 from app.core.chat_trace import trace_branch, trace_call, trace_coordinates, trace_note, trace_sources, trace_step
 from app.services.document_context import (
     CHOOSE_DOCUMENT, DIRECT_CONTEXT_CHARS, MAX_EXCERPT_CHARS, MAX_GROUPS, NARROW_SCOPE,
@@ -182,7 +181,6 @@ def _read_sources(client, model, task, pages, budget):
 
 def execute_plan(client, model, question, plan, scope, catalog, pages, explicit, search, *,
                  started_at=None, index_available=True, fetch_pages=None):
-    started = time.perf_counter()
     result = EvidenceResult()
     if plan.clarification_kind == "subject" and plan.clarification and plan.clarification.strip():
         result.notice = plan.clarification.strip()[:400]
@@ -321,9 +319,6 @@ def execute_plan(client, model, question, plan, scope, catalog, pages, explicit,
                     result.limitations.append(f"{task.query}: {limitation or 'Chưa tìm được căn cứ phù hợp.'}")
                     result.coverage_limited |= ordered_read or bool(task.section)
                     hit_read_limit |= limitation == NARROW_SCOPE
-                event(f"retrieval_plan_task_{len(seen)}", action="read" if ordered_read else "search",
-                      round=round_number, sourceCount=kept, groupBudgetRemaining=budget.groups,
-                      coverageLimited=bool(limitation))
         with trace_coordinates(round=round_number):
             trace_note("evidence", "done", round=round_number, count=len(result.sources),
                        status="limited" if result.limitations else "available", sources=trace_sources(result.sources))
@@ -361,7 +356,6 @@ def execute_plan(client, model, question, plan, scope, catalog, pages, explicit,
                     trace.final_state = "recovered"
                     trace.output(errorType=getattr(error, "error_type", type(error).__name__),
                                  reason="use_existing_evidence")
-                    failure("rag_plan_follow_up", error)
                     if plan.needs_follow_up:
                         result.limitations.append("Chưa hoàn tất lượt tìm bổ sung.")
                     break
@@ -379,8 +373,6 @@ def execute_plan(client, model, question, plan, scope, catalog, pages, explicit,
             result.limitations.append("Kế hoạch cần thêm căn cứ ngoài hai vòng tìm cho phép.")
     if not result.sources and not result.notice and hit_read_limit:
         result.notice = NARROW_SCOPE
-    event("retrieval_plan", taskCount=len(seen), rounds=round_number, sourceCount=len(result.sources),
-          limited=bool(result.limitations), elapsedMs=round((time.perf_counter() - started) * 1000))
     logger.info("RAG plan completed: rounds={}, tasks={}, sources={}, limited={}",
                 round_number, len(seen), len(result.sources), bool(result.limitations))
     return result
@@ -403,8 +395,6 @@ def _trace_search(search, task, catalog, pages, round_number, index_available):
             sources = trace_call("keywords", lambda: _search_saved_pages(task.query, pages),
                                  lambda result: {"count": len(result), "sources": trace_sources(result)},
                                  query=task.query, count=len(pages))
-            if sources:
-                event("retrieval", contextSource="saved_page_keywords")
             trace_branch("keywords", "evidence")
         else:
             trace_branch("pick", "evidence")

@@ -3,7 +3,6 @@ from loguru import logger
 from openai import OpenAI
 from app.services.openai_service import embed
 from app.core.config import settings
-from app.core.execution_trace import event, failure
 from app.core.chat_trace import trace_branch, trace_call, trace_note, trace_sources, trace_step
 from app.services.vector_service import vector_store
 
@@ -73,14 +72,9 @@ def hybrid_retrieve(
                 space_id, document_ids)
 
     # 1. Tạo Query Vector
-    event("retrieval", mode="hybrid")
-    try:
-        trace_branch("hybrid", "embedding")
-        query_vector = trace_call("embedding", lambda: embed(openai_client, [query], operation="retrieval_embedding")[0],
-                                  lambda vector: {"count": len(vector)}, query=query[:1000], documentIds=document_ids)
-    except Exception as error:
-        failure("embedding", error)
-        raise
+    trace_branch("hybrid", "embedding")
+    query_vector = trace_call("embedding", lambda: embed(openai_client, [query], operation="retrieval_embedding")[0],
+                              lambda vector: {"count": len(vector)}, query=query[:1000], documentIds=document_ids)
 
     # 2. Dense Search (Qdrant) & Sparse Search (BM25)
     dense_hits = []
@@ -142,7 +136,6 @@ def hybrid_retrieve(
                 final_chunks.append(meta)
 
             logger.info(f"[Retrieval Agent] FlashRank Re-ranker hoàn tất. Đã chọn {len(final_chunks)} chunks tinh hoa nhất.")
-            event("retrieval", rerank="applied")
             trace_branch("rerank", "pick")
             trace_note("pick", "done", count=len(final_chunks), sources=trace_sources(final_chunks))
             return final_chunks
@@ -153,7 +146,6 @@ def hybrid_retrieve(
             else:
                 trace_note("rerank", "recovered", errorType=type(e).__name__, reason="use_rrf_results")
 
-    event("retrieval", rerank="skipped_single_candidate" if len(merged_candidates) <= 1 else "unavailable_or_failed")
     final_chunks = merged_candidates[:target_top_k]
     if not active_ranker or len(merged_candidates) <= 1:
         trace_note("rerank", "skipped", reason="unavailable_or_single_candidate")

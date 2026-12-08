@@ -16,7 +16,6 @@ from app.services.document_context import (
     verified_citations,
 )
 from app.services.evidence_plan import EvidencePlan, EvidenceTask, execute_plan
-from app.core.execution_trace import event, failure, execution_trace
 from app.schemas.chat import ChatRequest, ChatResponse, Citation, ChatSummarizeRequest, ChatSummarizeResponse
 
 
@@ -152,7 +151,6 @@ class MultiAgentOrchestrator:
                     )
                     trace.output(intent=json.loads(response).get("intent"))
             except ValidationError as error:
-                failure("rag_plan_validation", error)
                 trace_branch("route_model", "route_fallback", reason="invalid_plan")
                 with trace_step("route_fallback", reason="invalid_plan"):
                     response = generate(
@@ -172,7 +170,6 @@ class MultiAgentOrchestrator:
             try:
                 plan = EvidencePlan.model_validate(result["evidence_plan"]) if result.get("evidence_plan") else None
             except ValidationError as error:
-                failure("rag_plan_validation", error)
                 plan = None
             return intent, RoutedDocumentScope(
                 **scope.model_dump(), evidence_plan=plan,
@@ -180,7 +177,6 @@ class MultiAgentOrchestrator:
                 subject_clarification=result.get("subject_clarification"),
             )
         except Exception as error:
-            failure("router", error)
             raise _chat_error(error) from None
 
     def retrieval_agent(self, question: str, space_id: int | None, document_ids: list[int]) -> list[dict]:
@@ -200,10 +196,7 @@ class MultiAgentOrchestrator:
                 )
                 trace.output(count=len(chunks))
         except Exception as error:
-            failure("retrieval", error)
             raise _chat_error(error) from None
-        if chunks:
-            event("retrieval", contextSource="hybrid")
         return [
             {
                 "pageNumber": chunk.get("pageNumber", 1),
@@ -272,7 +265,6 @@ class MultiAgentOrchestrator:
                 return []
             return normalized
         except (urllib.error.URLError, urllib.error.HTTPError, ValueError, json.JSONDecodeError) as error:
-            failure("page_fetch", error)
             raise RuntimeError(AI_ERROR) from None
 
     def general_chat_agent(self, question: str, chat_summary: str, history: List[dict]) -> Tuple[str, str]:
@@ -295,7 +287,6 @@ class MultiAgentOrchestrator:
             response = generate(self.client, self.chat_model, prompt, system_instruction, operation="chat_generation")
             return response, system_instruction + "\n\n" + prompt
         except Exception as error:
-            failure("general", error)
             raise _chat_error(error) from None
 
     def synthesis_agent(
@@ -348,10 +339,9 @@ class MultiAgentOrchestrator:
         except (json.JSONDecodeError, ValidationError):
             return {}
         except Exception as error:
-            failure("synthesis", error)
             raise _chat_error(error) from None
 
-    def evaluator_agent(self, answer: str, context: List[dict]) -> EvaluationSchema | None:
+    def evaluator_agent(self, answer: str, context: List[dict]) -> EvaluationSchema:
         logger.info(f"[Evaluator Agent] Performing QC using model '{self.evaluator_model}'.")
         context_str = "\n---\n".join([c.get("text", "") for c in context])
         system_instruction = (
@@ -381,9 +371,6 @@ class MultiAgentOrchestrator:
             logger.info(f"[Evaluator Agent] Quality score: {score} (Is Faithful: {is_faithful})")
             return result
         except Exception as error:
-            failure("evaluator", error)
-            if execution_trace.get() is not None:
-                return None
             raise _chat_error(error) from None
 
 
@@ -667,13 +654,6 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
         for item in unique_citations.values()
     ]
         
-    event("pipeline", intent=intent, retrievalMode="planned" if intent == "RAG" else None,
-          fallback=False, plannerFallback=planner_fallback,
-          insufficientReason=insufficient_reason,
-          qcStatus=qc_status, contexts=filtered_context, synthesisAttempts=attempts_count,
-          timings={"totalMs": (time.perf_counter() - t_start) * 1000,
-                   "routerMs": t_router * 1000, "retrievalMs": t_retrieval * 1000,
-                   "synthesisMs": t_synthesis_total * 1000, "evaluatorMs": t_eval_total * 1000})
     outcome = "answered"
     if not (intent == "GENERAL" or is_rag_success):
         outcome = "clarification" if scope_notice else "insufficient_evidence"

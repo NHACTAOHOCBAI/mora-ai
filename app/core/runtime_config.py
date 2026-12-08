@@ -30,9 +30,6 @@ def refresh_runtime_config() -> None:
         settings.openai_model = payload["chatModel"]
         settings.openai_parser_model = payload["parserModel"]
         settings.openai_embedding_model = payload["embeddingModel"]
-        settings.benchmark_judge_api_key = payload["benchmarkApiKey"]
-        settings.benchmark_judge_model = payload["benchmarkJudgeModel"]
-        settings.benchmark_judge_embedding_model = payload["benchmarkJudgeEmbeddingModel"]
         settings.ai_usage_vnd_per_usd = float(payload["vndPerUsd"])
         settings.ai_usage_pricing_version = payload["pricingVersion"]
         settings.runtime_model_prices = {
