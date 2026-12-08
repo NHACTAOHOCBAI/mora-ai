@@ -59,7 +59,7 @@ class ChatTraceTests(unittest.TestCase):
         ):
             with chat_trace.capture_chat_trace(uuid4(), True):
                 result = execute_plan(MagicMock(), "model", "CPU ngắt", plan, DEFAULT_SCOPE,
-                                      {60: "Slide.pdf"}, pages, True, lambda query, ids: [])
+                                      {60: "Slide.pdf"}, True, lambda query, ids: [], fetch_pages=lambda *_: pages)
         self.assertEqual(9, result.sources[0]["pageNumber"])
         events = [json.loads(call.args[0].data)["events"][0] for call in sender.call_args_list]
         self.assertTrue(any(event["stepId"] == "search" and event["target"] == "keywords" for event in events))
@@ -78,7 +78,7 @@ class ChatTraceTests(unittest.TestCase):
             ):
                 with chat_trace.capture_chat_trace(uuid4(), True):
                     execute_plan(MagicMock(), "model", "CPU", plan, DEFAULT_SCOPE,
-                                 {60: "Slide.pdf"}, pages, True, lambda query, ids: pages)
+                                 {60: "Slide.pdf"}, True, lambda query, ids: pages, fetch_pages=lambda *_: pages)
             events = [json.loads(call.args[0].data)["events"][0] for call in sender.call_args_list]
             self.assertEqual(bool(tasks), any(event["stepId"] == "round_start" for event in events))
             rounds = [event["round"] for event in events if event["stepId"] == "search"
@@ -96,9 +96,10 @@ class ChatTraceTests(unittest.TestCase):
         self.assertEqual({"expectedLast": 398, "truncated": True}, sender.call_args.args[0][-1]["data"])
 
     def test_missing_plan_uses_the_same_verified_rag_path(self):
-        request = ChatRequest(question="CPU", history=[], document_ids=[60], use_document_page_api=True, context=[
+        request = ChatRequest(question="CPU", history=[], document_ids=[60])
+        pages = [
             {"documentId": 60, "documentName": "Slide.pdf", "pageNumber": 9, "text": "CPU xử lý ngắt"},
-        ])
+        ]
         agent = chat_service.MultiAgentOrchestrator
         with (
             patch.object(chat_trace.settings, "ai_service_internal_key", "internal"),
@@ -110,7 +111,7 @@ class ChatTraceTests(unittest.TestCase):
                     {"documentId": 60, "pageNumber": 9, "quote": "CPU xử lý ngắt"},
                 ],
             }),
-            patch.object(agent, "fetch_pages", return_value=[page.model_dump() for page in request.context]),
+            patch.object(agent, "fetch_pages", return_value=pages),
             patch.object(agent, "evaluator_agent", return_value=chat_service.EvaluationSchema(
                 is_faithful=True, score=1.0, hallucinations=[],
             )),

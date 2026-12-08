@@ -41,7 +41,7 @@ class EvidencePlanTests(unittest.TestCase):
                     )
                     search = Mock(return_value=[source])
                     result = evidence_plan.execute_plan(
-                        Mock(), "model", question, plan, DEFAULT_SCOPE, catalog, [source], explicit, search,
+                        Mock(), "model", question, plan, DEFAULT_SCOPE, catalog, explicit, search, fetch_pages=Mock(),
                     )
                     search.assert_called_once_with(question, list(catalog))
                     self.assertIsNone(result.notice)
@@ -54,15 +54,15 @@ class EvidencePlanTests(unittest.TestCase):
         search = Mock()
         result = evidence_plan.execute_plan(
             Mock(), "model", "Tóm tắt slide này", plan, DEFAULT_SCOPE.model_copy(update={"mode": "overview"}),
-            {1: "Slide 1.pdf", 2: "Slide 2.pdf"}, [], False, search,
+            {1: "Slide 1.pdf", 2: "Slide 2.pdf"}, False, search, fetch_pages=Mock(),
         )
         self.assertEqual(evidence_plan.CHOOSE_DOCUMENT, result.notice)
         search.assert_not_called()
     def execute(self, tasks, pages, *, scope=DEFAULT_SCOPE, search=None, follow_up=False):
         plan = evidence_plan.EvidencePlan.model_validate({"tasks": tasks, "needs_follow_up": follow_up})
         return evidence_plan.execute_plan(
-            Mock(), "model", "question", plan, scope, {1: "Slide 1.pdf"}, pages, False,
-            search or Mock(return_value=[]),
+            Mock(), "model", "question", plan, scope, {1: "Slide 1.pdf"}, False, search or Mock(return_value=[]),
+            fetch_pages=lambda ids, first, last: [item for item in pages if item["documentId"] in ids],
         )
 
     def test_one_definition_uses_one_search(self):
@@ -122,9 +122,9 @@ class EvidencePlanTests(unittest.TestCase):
         search = Mock()
         result = evidence_plan.execute_plan(
             Mock(), "model", "Tóm tắt mục trên", plan, DEFAULT_SCOPE.model_copy(update={"mode": "overview"}),
-            {1: "Slide 1.pdf", 2: "Slide 2.pdf"}, [
+            {1: "Slide 1.pdf", 2: "Slide 2.pdf"}, False, search, fetch_pages=Mock(return_value=[
                 page(1, "# Scheduling\nTarget"), page(1, "# Memory\nOther document", 2),
-            ], False, search,
+            ]),
         )
         self.assertIsNone(result.notice)
         self.assertEqual(["# Scheduling\nTarget"], [item["text"] for item in result.sources])
@@ -199,7 +199,7 @@ class EvidencePlanTests(unittest.TestCase):
         ):
             result = chat_service.generate_chat_response(ChatRequest(
                 question="Compare SJF and Round Robin", history=[], document_ids=[1],
-                document_names={1: "Slide 1.pdf"}, use_document_page_api=True,
+                document_names={1: "Slide 1.pdf"},
             ))
         self.assertTrue(result.answerFound)
         self.assertEqual([12, 19], [citation.pageNumber for citation in result.citations])

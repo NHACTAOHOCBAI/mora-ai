@@ -12,7 +12,6 @@ class ChatLog:
     started: float
     space_id: int | None = None
     attempt_id: str | None = None
-    pipeline: str = "legacy"
     include_content: bool = False
     stage: str = "setup"
     attempts: int = 0
@@ -24,7 +23,7 @@ class ChatLog:
 
     def emit(self, event: str, level: str = "INFO", **fields):
         values = {
-            "space_id": self.space_id, "attempt_id": self.attempt_id, "pipeline": self.pipeline,
+            "space_id": self.space_id, "attempt_id": self.attempt_id, "pipeline": "metadata",
             "stage": self.stage, "elapsed_ms": self.elapsed_ms(), **fields,
         }
         details = " ".join(f"{key}={json.dumps(value, ensure_ascii=False)}" for key, value in values.items())

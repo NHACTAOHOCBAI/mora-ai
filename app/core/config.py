@@ -15,7 +15,6 @@ class Settings(BaseSettings):
     ai_service_internal_key: Optional[str] = None
     chat_page_fetch_timeout: float = 20.0
     chat_trace_include_questions: bool = False
-    chat_query_rewrite_timeout: float = 2.0
     runtime_model_prices: dict[str, dict[str, float]] = Field(default_factory=dict, exclude=True)
     retrieval_enabled: bool = False
 
@@ -23,7 +22,6 @@ class Settings(BaseSettings):
     qdrant_url: Optional[str] = None
     qdrant_host: str = "localhost"
     qdrant_port: int = 6333
-    qdrant_grpc_port: int = 6334
     qdrant_api_key: Optional[str] = None
 
     # Retrieval & Embedding

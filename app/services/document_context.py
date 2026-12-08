@@ -46,13 +46,10 @@ CHOOSE_PAGE = "Bạn cho mình biết số trang hoặc khoảng trang muốn đ
 NARROW_SCOPE = "Phạm vi tài liệu quá dài cho một lượt. Bạn có thể chọn ít tệp hơn hoặc chỉ định khoảng trang."
 
 
-def authorized_catalog(document_ids, document_names, pages):
-    catalog = dict(document_names)
-    for page in pages:
-        catalog.setdefault(page["documentId"], page["documentName"])
+def authorized_catalog(document_ids, document_names):
     if document_ids is not None:
-        return {doc_id: catalog.get(doc_id) for doc_id in document_ids}
-    return catalog
+        return {doc_id: document_names.get(doc_id) for doc_id in document_ids}
+    return dict(document_names)
 
 
 def select_document_ids(scope, catalog, explicit, *, targeted=False):

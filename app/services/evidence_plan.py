@@ -179,8 +179,8 @@ def _read_sources(client, model, task, pages, budget):
     return evidence, "Chưa trích được đầy đủ căn cứ trong phạm vi đã đọc." if incomplete else None
 
 
-def execute_plan(client, model, question, plan, scope, catalog, pages, explicit, search, *,
-                 started_at=None, index_available=True, fetch_pages=None):
+def execute_plan(client, model, question, plan, scope, catalog, explicit, search, *, fetch_pages,
+                 started_at=None, index_available=True):
     result = EvidenceResult()
     if plan.clarification_kind == "subject" and plan.clarification and plan.clarification.strip():
         result.notice = plan.clarification.strip()[:400]
@@ -204,15 +204,9 @@ def execute_plan(client, model, question, plan, scope, catalog, pages, explicit,
     allowed = {doc_id: catalog[doc_id] for doc_id in ids}
     if scope.extent in ("multiple", "all"):
         result.required_documents.update(ids)
-    pages = sorted(
-        (page for page in pages if page["documentId"] in allowed),
-        key=lambda page: (page["documentId"], page["pageNumber"]),
-    )
     fetched = {}
 
     def load_pages(task_catalog, first=None, last=None):
-        if fetch_pages is None:
-            return [page for page in pages if page["documentId"] in task_catalog]
         key = (tuple(task_catalog), first, last)
         if key not in fetched:
             fetched[key] = fetch_pages(list(task_catalog), first, last)

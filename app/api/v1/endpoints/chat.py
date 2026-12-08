@@ -56,7 +56,6 @@ def chat_endpoint(request: ChatRequest, x_ai_service_key: str | None = Header(de
         str(request.request_id or uuid4()), perf_counter(),
         space_id=request.space_id or request.spaceId,
         attempt_id=str(request.progress_id) if request.progress_id else None,
-        pipeline="metadata" if request.use_document_page_api else "legacy",
         include_content=settings.chat_trace_include_questions,
     )
     token = active_chat_log.set(chat_log)

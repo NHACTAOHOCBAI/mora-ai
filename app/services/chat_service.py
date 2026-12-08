@@ -375,9 +375,6 @@ class MultiAgentOrchestrator:
 
 
 def generate_chat_response(request: ChatRequest) -> ChatResponse:
-    if not request.use_document_page_api:
-        from app.services.legacy_chat_service import generate_chat_response as legacy_chat
-        return legacy_chat(request)
     chat_log = active_chat_log.get()
     t_start = time.perf_counter()
     started_at = time.monotonic()
@@ -387,15 +384,6 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
 
     space_id = request.space_id or request.spaceId
     document_ids = request.document_ids if request.document_ids is not None else request.documentIds
-    raw_context = [
-        {
-            "pageNumber": ctx.pageNumber,
-            "text": ctx.text,
-            "documentName": ctx.documentName,
-            "documentId": ctx.documentId,
-            "sectionPath": ctx.sectionPath
-        } for ctx in (request.context or [])
-    ]
     history = [
         {
             "sender": h.sender,
@@ -403,7 +391,7 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
         } for h in request.history
     ]
     
-    catalog = authorized_catalog(document_ids, request.document_names, raw_context)
+    catalog = authorized_catalog(document_ids, request.document_names)
     # 1. Router Agent quyết định hướng đi
     if chat_log:
         chat_log.stage = "router"
@@ -463,7 +451,7 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
         with trace_step("plan", mode=scope.mode, count=len(plan.tasks), documentIds=list(catalog),
                         queries=[f"{task.action}: {task.query}" for task in plan.tasks]) as trace:
             planned_evidence = execute_plan(
-                orchestrator.client, orchestrator.chat_model, request.question, plan, scope, catalog, raw_context,
+                orchestrator.client, orchestrator.chat_model, request.question, plan, scope, catalog,
                 request.document_scope_explicit,
                 lambda query, ids: orchestrator.retrieval_agent(query, space_id, ids),
                 started_at=started_at, index_available=bool(space_id and settings.retrieval_enabled),

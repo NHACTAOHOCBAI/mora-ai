@@ -43,7 +43,7 @@ class DocumentContextTests(unittest.TestCase):
             generate.side_effect = model
             response = chat_service.generate_chat_response(ChatRequest(
                 question="Review the requested sources", history=[], document_ids=document_ids,
-                document_scope_explicit=explicit, use_document_page_api=True,
+                document_scope_explicit=explicit,
                 document_names={item["documentId"]: item["documentName"] for item in pages},
             ))
             targeted.assert_not_called()
@@ -127,8 +127,7 @@ class DocumentContextTests(unittest.TestCase):
 class PageFetchContractTests(unittest.TestCase):
     def _request(self):
         return ChatRequest(
-            question="Read pages", history=[], space_id=3, request_id=uuid4(),
-            use_document_page_api=True, page_access_token="capability",
+            question="Read pages", history=[], space_id=3, request_id=uuid4(), page_access_token="capability",
         )
 
     def _response(self, pages):
@@ -176,7 +175,7 @@ class PipelineContractTests(unittest.TestCase):
             agent.fetch_pages.return_value = []
             response = chat_service.generate_chat_response(ChatRequest(
                 question="Explain this", history=[], space_id=3, document_ids=[1],
-                document_names={1: "source"}, use_document_page_api=True,
+                document_names={1: "source"},
             ))
             self.assertFalse(response.answerFound)
             agent.synthesis_agent.assert_not_called()
@@ -186,7 +185,7 @@ class PipelineContractTests(unittest.TestCase):
         sources = [page(1, "First"), page(1, "Second", 2, "Second.pdf")]
         scope = document_scope(extent="multiple")
         request = ChatRequest(question="Compare these files", history=[], document_ids=[1, 2],
-                              document_scope_explicit=True, use_document_page_api=True)
+                              document_scope_explicit=True)
         for repaired in (True, False):
             with (
                 self.subTest(repaired=repaired),
@@ -249,7 +248,6 @@ class PipelineContractTests(unittest.TestCase):
                 try:
                     result = chat_service.generate_chat_response(ChatRequest(
                         question="Explain the source", history=[], document_ids=[1],
-                        use_document_page_api=True,
                     ))
                 finally:
                     active_chat_log.reset(token)
@@ -279,7 +277,7 @@ class PipelineContractTests(unittest.TestCase):
                 patch.object(chat_service.MultiAgentOrchestrator, "evaluator_agent") as evaluator,
             ):
                 result = chat_service.generate_chat_response(ChatRequest(
-                    question="Explain page 1", history=[], document_ids=[1], use_document_page_api=True,
+                    question="Explain page 1", history=[], document_ids=[1],
                 ))
                 self.assertFalse(result.answerFound)
                 self.assertEqual(result.citations, [])
@@ -287,8 +285,7 @@ class PipelineContractTests(unittest.TestCase):
                 evaluator.assert_not_called()
 
     def test_hybrid_retrieval_failure_is_a_processing_error(self):
-        request = ChatRequest(question="Find a detail", history=[], space_id=1, document_ids=[1],
-                              use_document_page_api=True)
+        request = ChatRequest(question="Find a detail", history=[], space_id=1, document_ids=[1])
         with (
             patch.object(chat_service, "get_client"),
             patch.object(chat_service.MultiAgentOrchestrator, "retrieval_agent", side_effect=RuntimeError),
@@ -302,8 +299,7 @@ class PipelineContractTests(unittest.TestCase):
         synthesize.assert_not_called()
 
     def test_invalid_page_plan_clarifies_before_fetching(self):
-        request = ChatRequest(question="Explain page range", history=[], document_ids=[1],
-                              use_document_page_api=True)
+        request = ChatRequest(question="Explain page range", history=[], document_ids=[1])
         for first, last in ((0, 2), (5, 2), (None, 2)):
             with (
                 self.subTest(first=first, last=last),
@@ -316,10 +312,3 @@ class PipelineContractTests(unittest.TestCase):
                 response = chat_service.generate_chat_response(request)
                 self.assertFalse(response.answerFound)
                 fetch.assert_not_called()
-
-    def test_rollback_uses_legacy_pipeline(self):
-        from app.services import legacy_chat_service
-        with patch.object(legacy_chat_service, "generate_chat_response") as legacy:
-            request = ChatRequest(question="Hello", history=[], use_document_page_api=False)
-            self.assertIs(chat_service.generate_chat_response(request), legacy.return_value)
-            legacy.assert_called_once_with(request)
