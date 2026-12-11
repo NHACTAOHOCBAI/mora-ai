@@ -6,6 +6,7 @@ from app.core.runtime_config import RuntimeConfigurationError
 from app.services.vector_service import vector_store
 from app.core.config import settings
 from app.core.usage_tracking import collect_usage
+from app.services.document_context import verified_citations
 
 router = APIRouter()
 
@@ -46,6 +47,21 @@ Tiêu đề ngắn gọn, mô tả chủ đề chung của bộ tài liệu."""
             prompt = f"Số flashcard: {request.cardCount}\n\nNGỮ CẢNH:\n{context}"
             response = generate(get_client(), settings.openai_model, prompt, instruction, StudyGenerateResponse, operation="study_generation")
             result = StudyGenerateResponse.model_validate(json.loads(response))
+            # Require every generated item to cite a quote that appears on the
+            # cited page in the exact context supplied to the model.
+            citations = [item.citation.model_dump() for item in [*result.flashcards, *result.quizQuestions]]
+            verified = verified_citations(citations, context_rows)
+            if len(verified) != len(citations):
+                raise HTTPException(status_code=503, detail=AI_ERROR)
+            verified_by_key = {
+                (item["documentId"], item["pageNumber"], " ".join(item["quote"].split())): item
+                for item in verified
+            }
+            for item in [*result.flashcards, *result.quizQuestions]:
+                key = (item.citation.documentId, item.citation.pageNumber, " ".join(item.citation.quote.split()))
+                source = verified_by_key[key]
+                item.citation.documentName = source["documentName"]
+                item.citation.quote = source["quote"]
             return {**result.model_dump(), "usage": usage}
     except HTTPException:
         raise
