@@ -44,8 +44,10 @@ def generate(client, model, prompt, instructions, schema=None, operation="chat")
         record_usage(response, model, operation)
         return response.output_text
     except OpenAIError as error:
-        logger.error("OpenAI request failed: type={}, HTTP={}", type(error).__name__,
-                     getattr(error, "status_code", None))
+        logger.error("OpenAI request failed: type={}, HTTP={}, code={}, param={}, message={}",
+                     type(error).__name__, getattr(error, "status_code", None),
+                     getattr(error, "code", None), getattr(error, "param", None),
+                     getattr(error, "message", "")[:500])
         status = getattr(error, "status_code", None)
         retryable = isinstance(error, APIConnectionError) or status in (408, 409, 429) or (
             isinstance(status, int) and status >= 500

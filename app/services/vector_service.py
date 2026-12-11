@@ -309,7 +309,7 @@ class VectorStoreManager:
             if not items: continue
             step = max(1, len(items) // per_document)
             for item in items[::step][:per_document]:
-                sampled.append({"documentId": item.get("document_id"), "documentName": item.get("document_name"), "pageNumber": item.get("page_number"), "content": item.get("content"), "enrichedContent": item.get("enriched_content")})
+                sampled.append({"documentId": item.get("document_id"), "documentName": item.get("document_name"), "pageNumber": item.get("page_number"), "sectionPath": item.get("section_path", ""), "content": item.get("content"), "enrichedContent": item.get("enriched_content")})
         return sampled
 
 vector_store = VectorStoreManager()
