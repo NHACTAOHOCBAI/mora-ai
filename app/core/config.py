@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     backend_url: str = "http://localhost:8080"
     ai_service_internal_key: Optional[str] = None
     chat_page_fetch_timeout: float = 20.0
-    chat_trace_include_questions: bool = False
+    chat_log_include_content: bool = False
     eval_space_id: int | None = None
     eval_capture_dir: str | None = None
     eval_otlp_endpoint: str | None = None

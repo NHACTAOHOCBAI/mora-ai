@@ -3,7 +3,6 @@ from loguru import logger
 from openai import OpenAI
 from app.services.openai_service import embed
 from app.core.config import settings
-from app.core.chat_trace import trace_branch, trace_call, trace_note, trace_sources, trace_step
 from app.services.vector_service import vector_store
 
 _ranker = None
@@ -72,39 +71,29 @@ def hybrid_retrieve(
                 space_id, document_ids)
 
     # 1. Tạo Query Vector
-    trace_branch("hybrid", "embedding")
-    query_vector = trace_call("embedding", lambda: embed(openai_client, [query], operation="retrieval_embedding")[0],
-                              lambda vector: {"count": len(vector)}, query=query[:1000], documentIds=document_ids)
+    query_vector = embed(openai_client, [query], operation="retrieval_embedding")[0]
 
     # 2. Dense Search (Qdrant) & Sparse Search (BM25)
     dense_hits = []
     if query_vector:
-        trace_branch("embedding", "dense")
-        dense_hits = trace_call("dense", lambda: vector_store.search_dense(
+        dense_hits = vector_store.search_dense(
             space_id=space_id,
             query_vector=query_vector,
             limit=settings.retrieval_dense_limit,
             document_ids=document_ids
-        ), lambda hits: {"count": len(hits)}, documentIds=document_ids)
-    else:
-        trace_note("dense", "skipped", reason="empty_embedding")
+        )
 
-    trace_branch("embedding", "bm25")
-    sparse_hits = trace_call("bm25", lambda: vector_store.search_sparse(
+    sparse_hits = vector_store.search_sparse(
         space_id=space_id,
         query=query,
         limit=settings.retrieval_sparse_limit,
         document_ids=document_ids
-    ), lambda hits: {"count": len(hits)}, query=query[:1000], documentIds=document_ids)
+    )
 
     logger.info(f"[Retrieval Agent] Tìm thấy {len(dense_hits)} Dense hits và {len(sparse_hits)} Sparse hits.")
 
     # 3. RRF Fusion
-    if query_vector:
-        trace_branch("dense", "rrf")
-    trace_branch("bm25", "rrf")
-    merged_candidates = trace_call("rrf", lambda: rrf_merge(dense_hits, sparse_hits, top_n=20),
-                                   lambda hits: {"count": len(hits)}, count=len(dense_hits) + len(sparse_hits))
+    merged_candidates = rrf_merge(dense_hits, sparse_hits, top_n=20)
     if not merged_candidates:
         logger.warning(f"[Retrieval Agent] Không tìm thấy chunk nào trong Vector Store cho Space {space_id}.")
         return []
@@ -112,7 +101,6 @@ def hybrid_retrieve(
     # 4. Stage 2: Re-ranking với FlashRank
     active_ranker = get_ranker()
     if active_ranker and len(merged_candidates) > 1:
-        rerank_trace = None
         try:
             from flashrank import RerankRequest
             passages = [
@@ -124,10 +112,7 @@ def hybrid_retrieve(
                 for item in merged_candidates
             ]
             rerank_request = RerankRequest(query=query, passages=passages)
-            trace_branch("rrf", "rerank")
-            with trace_step("rerank", count=len(merged_candidates)) as rerank_trace:
-                rerank_results = active_ranker.rerank(rerank_request)
-                rerank_trace.output(count=len(rerank_results))
+            rerank_results = active_ranker.rerank(rerank_request)
 
             final_chunks = []
             for hit in rerank_results[:target_top_k]:
@@ -136,20 +121,10 @@ def hybrid_retrieve(
                 final_chunks.append(meta)
 
             logger.info(f"[Retrieval Agent] FlashRank Re-ranker hoàn tất. Đã chọn {len(final_chunks)} chunks tinh hoa nhất.")
-            trace_branch("rerank", "pick")
-            trace_note("pick", "done", count=len(final_chunks), sources=trace_sources(final_chunks))
             return final_chunks
         except Exception as e:
             logger.error(f"[Retrieval Agent] Lỗi trong quá trình FlashRank re-ranking: {e}. Sử dụng kết quả RRF.", exc_info=True)
-            if rerank_trace:
-                rerank_trace.note("recovered", errorType=type(e).__name__, reason="use_rrf_results")
-            else:
-                trace_note("rerank", "recovered", errorType=type(e).__name__, reason="use_rrf_results")
 
     final_chunks = merged_candidates[:target_top_k]
-    if not active_ranker or len(merged_candidates) <= 1:
-        trace_note("rerank", "skipped", reason="unavailable_or_single_candidate")
-    trace_branch("rrf", "pick", reason="use_rrf_results")
-    trace_note("pick", "done", count=len(final_chunks), sources=trace_sources(final_chunks))
     logger.info(f"[Retrieval Agent] Đã chọn Top {len(final_chunks)} chunks theo điểm RRF.")
     return final_chunks

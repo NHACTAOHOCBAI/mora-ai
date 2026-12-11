@@ -290,7 +290,7 @@ class OpenAiMigrationTests(unittest.TestCase):
                 attempt_id = str(uuid4())
                 try:
                     with (
-                        patch.object(settings, "chat_trace_include_questions", include),
+                        patch.object(settings, "chat_log_include_content", include),
                         patch.object(chat_service, "get_client"),
                         patch.object(chat_service.MultiAgentOrchestrator, "route_agent",
                                      return_value=("GENERAL", chat_service.DEFAULT_SCOPE)),

@@ -8,7 +8,6 @@ class ChatHistoryItem(BaseModel):
 
 class ChatRequest(BaseModel):
     request_id: UUID | None = None
-    trace_enabled: bool = False
     progress_id: UUID | None = None
     question: str
     history: List[ChatHistoryItem]

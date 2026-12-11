@@ -10,7 +10,6 @@ from app.services.openai_service import AI_ERROR, AI_CONFIGURATION_ERROR, get_cl
 from app.core.config import settings
 from app.core.runtime_config import RuntimeConfigurationError
 from app.core.usage_tracking import collect_usage
-from app.core.chat_trace import capture_chat_trace, trace_branch, trace_step
 from app.core.chat_logging import ChatLog, active_chat_log
 from app.core.eval_trace import capture_eval
 
@@ -57,7 +56,7 @@ def chat_endpoint(request: ChatRequest, x_ai_service_key: str | None = Header(de
         str(request.request_id or uuid4()), perf_counter(),
         space_id=request.space_id or request.spaceId,
         attempt_id=str(request.progress_id) if request.progress_id else None,
-        include_content=settings.chat_trace_include_questions,
+        include_content=settings.chat_log_include_content,
     )
     token = active_chat_log.set(chat_log)
     try:
@@ -65,18 +64,8 @@ def chat_endpoint(request: ChatRequest, x_ai_service_key: str | None = Header(de
         key = (settings.ai_service_internal_key or "").strip()
         authenticated = bool(key and isinstance(x_ai_service_key, str)
                              and hmac.compare_digest(key.encode(), x_ai_service_key.encode()))
-        with (capture_eval(request, authenticated),
-              capture_chat_trace(request.request_id, request.trace_enabled and authenticated),
-              collect_usage() as usage):
-            trace_branch("dispatch", "pipeline")
-            try:
-                with trace_step("pipeline", question=request.question[:1000]) as trace:
-                    response = generate_chat_response(request)
-                    trace.output(answerFound=response.answerFound, answer=response.answer[:1000],
-                                 citationCount=len(response.citations))
-            except Exception:
-                trace_branch("pipeline", "result", reason="python_request_failed")
-                raise
+        with capture_eval(request, authenticated), collect_usage() as usage:
+            response = generate_chat_response(request)
             response.usage = usage
             return response
     except Exception as error:

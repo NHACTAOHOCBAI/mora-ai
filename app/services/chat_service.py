@@ -11,7 +11,6 @@ from app.core.config import settings
 from app.core.chat_progress import report_progress
 from app.core.chat_logging import active_chat_log
 from app.core.eval_trace import record_eval_result, record_eval_sources
-from app.core.chat_trace import trace_branch, trace_note, trace_sources, trace_step
 from app.services.document_context import (
     DEFAULT_SCOPE, DocumentScope, authorized_catalog,
     verified_citations,
@@ -144,20 +143,15 @@ class MultiAgentOrchestrator:
         )
         try:
             try:
-                trace_branch("router", "route_model")
-                with trace_step("route_model", model=self.router_model) as trace:
-                    response = generate(
-                        self.client, self.router_model, prompt, system_instruction + planning_instructions, RouteSchema,
-                        operation="chat_router",
-                    )
-                    trace.output(intent=json.loads(response).get("intent"))
-            except ValidationError as error:
-                trace_branch("route_model", "route_fallback", reason="invalid_plan")
-                with trace_step("route_fallback", reason="invalid_plan"):
-                    response = generate(
-                        self.client, self.router_model, prompt, system_instruction,
-                        RouteIntentSchema, operation="chat_router",
-                    )
+                response = generate(
+                    self.client, self.router_model, prompt, system_instruction + planning_instructions, RouteSchema,
+                    operation="chat_router",
+                )
+            except ValidationError:
+                response = generate(
+                    self.client, self.router_model, prompt, system_instruction,
+                    RouteIntentSchema, operation="chat_router",
+                )
             result = json.loads(response)
             allows_general = (
                 result.get("intent") == "GENERAL"
@@ -170,7 +164,7 @@ class MultiAgentOrchestrator:
             scope = DocumentScope.model_validate(result["document_scope"]) if result.get("document_scope") else DEFAULT_SCOPE
             try:
                 plan = EvidencePlan.model_validate(result["evidence_plan"]) if result.get("evidence_plan") else None
-            except ValidationError as error:
+            except ValidationError:
                 plan = None
             return intent, RoutedDocumentScope(
                 **scope.model_dump(), evidence_plan=plan,
@@ -182,20 +176,15 @@ class MultiAgentOrchestrator:
 
     def retrieval_agent(self, question: str, space_id: int | None, document_ids: list[int]) -> list[dict]:
         if not (space_id and settings.retrieval_enabled and document_ids):
-            reason = "index_disabled" if not settings.retrieval_enabled else "no_search_scope"
-            trace_note("hybrid", "skipped", reason=reason)
             return []
 
         from app.services.retrieval_service import hybrid_retrieve
 
         try:
-            trace_branch("search", "hybrid")
-            with trace_step("hybrid", query=question[:1000], documentIds=document_ids) as trace:
-                chunks = hybrid_retrieve(
-                    query=question, space_id=space_id, document_ids=document_ids,
-                    openai_client=self.client.with_options(timeout=12.0, max_retries=0),
-                )
-                trace.output(count=len(chunks))
+            chunks = hybrid_retrieve(
+                query=question, space_id=space_id, document_ids=document_ids,
+                openai_client=self.client.with_options(timeout=12.0, max_retries=0),
+            )
         except Exception as error:
             raise _chat_error(error) from None
         return [
@@ -379,9 +368,7 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
     chat_log = active_chat_log.get()
     t_start = time.perf_counter()
     started_at = time.monotonic()
-    trace_branch("pipeline", "runtime_config")
-    with trace_step("runtime_config"):
-        orchestrator = MultiAgentOrchestrator()
+    orchestrator = MultiAgentOrchestrator()
 
     space_id = request.space_id or request.spaceId
     document_ids = request.document_ids if request.document_ids is not None else request.documentIds
@@ -391,16 +378,13 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
             "text": h.text
         } for h in request.history
     ]
-    
+
     catalog = authorized_catalog(document_ids, request.document_names)
     # 1. Router Agent quyết định hướng đi
     if chat_log:
         chat_log.stage = "router"
     t_router_start = time.perf_counter()
-    trace_branch("runtime_config", "router")
-    with trace_step("router", question=request.question[:1000], documentIds=list(catalog)) as trace:
-        intent, scope = orchestrator.route_agent(request.question, request.chat_summary or "", history, catalog)
-        trace.output(intent=intent, mode=scope.mode)
+    intent, scope = orchestrator.route_agent(request.question, request.chat_summary or "", history, catalog)
     plan = getattr(scope, "evidence_plan", None)
     planner_fallback = intent == "RAG" and not (
         plan and (
@@ -408,19 +392,17 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
             or (plan.clarification_kind == "subject" and (plan.clarification or "").strip())
         )
     )
-    trace_branch("router", "general" if intent == "GENERAL" else "plan_fallback" if planner_fallback else "plan")
     t_router = time.perf_counter() - t_router_start
     if chat_log:
         chat_log.emit("routed", intent=intent, mode=scope.mode, step_ms=round(t_router * 1000, 2))
 
-    
     answer = ""
     citations = []
     t_retrieval = 0.0
     t_synthesis_total = 0.0
     t_eval_total = 0.0
     attempts_count = 0
-    
+
     # 2. Xử lý theo phân loại
     is_rag_success = False
     insufficient_reason = None
@@ -438,27 +420,21 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
             query = ((getattr(scope, "resolved_query", None) or "").strip() or request.question.strip())[:500]
             subject_clarification = (getattr(scope, "subject_clarification", None) or "").strip()
             action = "search" if scope.mode == "targeted" else "read"
-            with trace_step("plan_fallback", mode=scope.mode, reason="missing_or_invalid_plan") as trace:
-                plan = EvidencePlan(
-                    tasks=[EvidenceTask(action=action, query=query)] if query and not subject_clarification else [],
-                    clarification=subject_clarification or None,
-                    clarification_kind="subject" if subject_clarification else None,
-                )
-                trace.output(action=action if plan.tasks else None, query=query, notice=plan.clarification)
-                trace.branch("plan")
+            plan = EvidencePlan(
+                tasks=[EvidenceTask(action=action, query=query)] if query and not subject_clarification else [],
+                clarification=subject_clarification or None,
+                clarification_kind="subject" if subject_clarification else None,
+            )
         else:
             plan = plan.model_copy(update={"tasks": [task for task in plan.tasks if task.query.strip()]})
 
-        with trace_step("plan", mode=scope.mode, count=len(plan.tasks), documentIds=list(catalog),
-                        queries=[f"{task.action}: {task.query}" for task in plan.tasks]) as trace:
-            planned_evidence = execute_plan(
-                orchestrator.client, orchestrator.chat_model, request.question, plan, scope, catalog,
-                request.document_scope_explicit,
-                lambda query, ids: orchestrator.retrieval_agent(query, space_id, ids),
-                started_at=started_at, index_available=bool(space_id and settings.retrieval_enabled),
-                fetch_pages=lambda ids, first, last: orchestrator.fetch_pages(request, ids, first, last),
-            )
-            trace.output(count=len(planned_evidence.sources), notice=planned_evidence.notice)
+        planned_evidence = execute_plan(
+            orchestrator.client, orchestrator.chat_model, request.question, plan, scope, catalog,
+            request.document_scope_explicit,
+            lambda query, ids: orchestrator.retrieval_agent(query, space_id, ids),
+            started_at=started_at,
+            fetch_pages=lambda ids, first, last: orchestrator.fetch_pages(request, ids, first, last),
+        )
         scope_notice = planned_evidence.notice
         filtered_context = [] if scope_notice else planned_evidence.sources
         t_retrieval = time.perf_counter() - t_retrieval_start
@@ -468,10 +444,7 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
 
         if not filtered_context:
             insufficient_reason = "scope_needed" if scope_notice else "no_context"
-            if not planned_evidence.terminal_branch:
-                trace_branch("evidence", "clarify" if scope_notice else "insufficient", notice=scope_notice)
         else:
-            trace_branch("evidence", "synthesis", count=len(filtered_context))
             max_retries = 2
             validation_reason = None
             for attempt in range(max_retries):
@@ -480,45 +453,32 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                     chat_log.stage = "synthesis"
                     chat_log.attempts = attempts_count
                 logger.info(f"[Orchestrator] Synthesis attempt {attempt + 1}")
-                
+
                 report_progress(request.progress_id or request.request_id, "writing" if attempt == 0 else "rewriting")
                 t_synth_start = time.perf_counter()
                 record_eval_sources(filtered_context)
-                with trace_step("synthesis", attempt=attempt + 1, question=request.question[:1000],
-                                sources=trace_sources(filtered_context)) as trace:
-                    rag_result = orchestrator.synthesis_agent(
-                        request.question, filtered_context, request.chat_summary or "", history,
-                        limitations=planned_evidence.limitations, validation_reason=validation_reason,
-                    )
-                    trace.output(answer=(rag_result.get("answer") or "")[:1000],
-                                 answerFound=rag_result.get("hasSufficientInfo"),
-                                 sources=trace_sources(rag_result.get("citations")))
+                rag_result = orchestrator.synthesis_agent(
+                    request.question, filtered_context, request.chat_summary or "", history,
+                    limitations=planned_evidence.limitations, validation_reason=validation_reason,
+                )
                 t_synth = time.perf_counter() - t_synth_start
                 t_synthesis_total += t_synth
-                
+
                 has_info = rag_result.get("hasSufficientInfo", True)
                 if not has_info:
                     insufficient_reason = "insufficient_context"
-                    trace_branch("synthesis", "insufficient", reason=insufficient_reason)
                     break
-                
+
                 answer = rag_result.get("answer", "")
                 citations = rag_result.get("citations", [])
-                trace_branch("synthesis", "verify")
-                with trace_step("verify", attempt=attempt + 1, sources=trace_sources(citations)) as trace:
-                    citations = verified_citations(citations, filtered_context)
-                    cited_documents = {item["documentId"] for item in citations}
-                    valid = bool(
-                        answer.strip() and citations and (
-                            planned_evidence.limitations
-                            or planned_evidence.required_documents.issubset(cited_documents)
-                        )
+                citations = verified_citations(citations, filtered_context)
+                cited_documents = {item["documentId"] for item in citations}
+                valid = bool(
+                    answer.strip() and citations and (
+                        planned_evidence.limitations
+                        or planned_evidence.required_documents.issubset(cited_documents)
                     )
-                    trace.output(citationCount=len(citations), faithful=valid, sources=trace_sources(citations))
-                    trace.branch("evaluate" if valid else "retry" if attempt == 0 else "insufficient")
-                    if not valid:
-                        trace.final_state = "recovered" if attempt == 0 else "failed"
-                        trace.output(reason="invalid_citations")
+                )
                 if not valid:
                     qc_status = "failed"
                     missing = sorted(planned_evidence.required_documents - cited_documents)
@@ -526,28 +486,20 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                     if attempt == 0:
                         if chat_log:
                             chat_log.emit("retry", outcome="scheduled", reason="invalid_citations")
-                        trace_note("retry", "done", attempt=2, reason="invalid_citations")
-                        trace_branch("retry", "synthesis", reason="invalid_citations")
                     continue
-                
+
                 if chat_log:
                     chat_log.stage = "evaluator"
                 # Evaluator Agent kiểm QC câu trả lời
                 report_progress(request.progress_id or request.request_id, "checking")
                 t_eval_start = time.perf_counter()
-                with trace_step("evaluate", attempt=attempt + 1, answer=answer[:1000],
-                                sources=trace_sources(filtered_context)) as trace:
-                    evaluation = orchestrator.evaluator_agent(answer, filtered_context)
-                    score = evaluation.score if evaluation is not None else None
-                    is_faithful = evaluation is not None and evaluation.is_faithful
-                    trace.output(faithful=is_faithful, score=score)
-                    accepted = score is not None and score >= 0.7 and is_faithful
-                    if not accepted:
-                        trace.final_state = "recovered" if attempt == 0 and score is not None else "failed"
-                        trace.output(reason="evaluation_rejected" if score is not None else "evaluation_unavailable")
+                evaluation = orchestrator.evaluator_agent(answer, filtered_context)
+                score = evaluation.score if evaluation is not None else None
+                is_faithful = evaluation is not None and evaluation.is_faithful
+                accepted = score is not None and score >= 0.7 and is_faithful
                 t_eval = time.perf_counter() - t_eval_start
                 t_eval_total += t_eval
-                
+
                 if chat_log:
                     chat_log.emit("evaluated", attempt=attempts_count, score=score,
                                   outcome="passed" if accepted else "rejected", step_ms=round(t_eval * 1000, 2))
@@ -558,19 +510,15 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                     qc_status = "passed"
                     logger.info(f"[Orchestrator] QC passed! (Score: {score}, Synthesis: {t_synth:.2f}s, Evaluator: {t_eval:.2f}s)")
                     is_rag_success = True
-                    trace_branch("evaluate", "ai_result", status="accepted")
                     if planned_evidence.coverage_limited:
                         answer += "\n\nMình chỉ tổng hợp được phần có căn cứ trong phạm vi đã đọc."
                     break
                 else:
                     qc_status = "failed"
-                    trace_branch("evaluate", "retry" if attempt == 0 else "insufficient", reason="evaluation_rejected")
                     validation_reason = "; ".join(evaluation.hallucinations)[:1000] or "Evaluator rejected the answer."
                     if attempt == 0:
                         if chat_log:
                             chat_log.emit("retry", outcome="scheduled", reason="evaluator_unsupported")
-                        trace_note("retry", "done", attempt=2, reason="evaluation_rejected")
-                        trace_branch("retry", "synthesis", reason="evaluation_rejected")
                     logger.warning(f"[Orchestrator] QC failed with score {score} (Synthesis: {t_synth:.2f}s, Evaluator: {t_eval:.2f}s). Retrying synthesis...")
 
     if intent == "GENERAL":
@@ -579,10 +527,7 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
             chat_log.attempts = 1
         report_progress(request.progress_id or request.request_id, "writing")
         t_synth_start = time.perf_counter()
-        with trace_step("general", question=request.question[:1000]) as trace:
-            answer, _ = orchestrator.general_chat_agent(request.question, request.chat_summary or "", history)
-            trace.output(answer=answer[:1000])
-            trace.branch("ai_result")
+        answer, _ = orchestrator.general_chat_agent(request.question, request.chat_summary or "", history)
         t_synthesis_total += time.perf_counter() - t_synth_start
     elif not is_rag_success:
         if qc_status == "failed" and insufficient_reason is None:
@@ -593,12 +538,6 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                 "Nếu biết chương hoặc trang liên quan, bạn có thể chỉ rõ để mình tìm lại."
             )
             citations = []
-            if scope_notice:
-                with trace_step("clarify", notice=scope_notice) as trace:
-                    trace.branch("ai_result")
-            else:
-                with trace_step("insufficient", reason=insufficient_reason) as trace:
-                    trace.branch("ai_result")
 
     t_total = time.perf_counter() - t_start
     if intent == "RAG":
@@ -611,7 +550,7 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
             f"⚡ [Latency Metrics] Tổng thời gian phản hồi (General Chat): {t_total:.2f}s "
             f"(Router: {t_router:.2f}s | Synthesis: {t_synthesis_total:.2f}s)"
         )
-        
+
     # Map và deduplicate citations sang DTO Citation (gom các quote cùng trang)
     unique_citations = {}
     for c in citations:
@@ -622,7 +561,7 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
         doc_name = c.get("documentName")
         quote = (c.get("quote") or "").strip()
         key = (doc_id, doc_name, page_num)
-        
+
         if key not in unique_citations:
             unique_citations[key] = {
                 "pageNumber": page_num,
@@ -643,21 +582,18 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
         )
         for item in unique_citations.values()
     ]
-        
+
     outcome = "answered"
     if not (intent == "GENERAL" or is_rag_success):
         outcome = "clarification" if scope_notice else "insufficient_evidence"
     elif planned_evidence and planned_evidence.coverage_limited:
         outcome = "partial_coverage"
     record_eval_result(outcome)
-    with trace_step("ai_result", answerFound=intent == "GENERAL" or is_rag_success, answer=answer[:1000],
-                    citationCount=len(citations_mapped), status=outcome) as trace:
-        trace.branch("usage")
-        response = ChatResponse(
-            answerFound=intent == "GENERAL" or is_rag_success,
-            answer=answer,
-            citations=citations_mapped,
-        )
+    response = ChatResponse(
+        answerFound=intent == "GENERAL" or is_rag_success,
+        answer=answer,
+        citations=citations_mapped,
+    )
 
     if chat_log:
         chat_log.emit("completed", outcome=outcome, reason=insufficient_reason or "none",
