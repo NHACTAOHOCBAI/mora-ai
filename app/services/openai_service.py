@@ -5,6 +5,7 @@ from openai import APIConnectionError, OpenAI, OpenAIError
 from loguru import logger
 from app.core.config import settings
 from app.core.runtime_config import refresh_runtime_config, RuntimeConfigurationError
+from app.core.eval_trace import eval_span
 from app.core.usage_tracking import record_usage
 
 AI_ERROR = "Dịch vụ AI đang gặp sự cố. Vui lòng thử lại sau."
@@ -27,41 +28,43 @@ class RetryableGenerationError(RuntimeError):
 
 def generate(client, model, prompt, instructions, schema=None, operation="chat"):
     kwargs = dict(model=model, input=prompt, instructions=instructions, store=False)
-    try:
-        if schema:
-            response = client.responses.parse(**kwargs, text_format=schema)
-            if response.status != "completed" or response.output_parsed is None:
-                logger.error("OpenAI structured response chưa hoàn tất hoặc bị từ chối.")
+    with eval_span(operation, {"llm.model_name": model, "structured": schema is not None}, kind="LLM"):
+        try:
+            if schema:
+                response = client.responses.parse(**kwargs, text_format=schema)
+                if response.status != "completed" or response.output_parsed is None:
+                    logger.error("OpenAI structured response chưa hoàn tất hoặc bị từ chối.")
+                    raise RuntimeError(AI_ERROR)
+                record_usage(response, model, operation)
+                return response.output_parsed.model_dump_json()
+            response = client.responses.create(**kwargs)
+            if response.status != "completed":
+                logger.error("OpenAI response chưa hoàn tất hoặc không có nội dung.")
                 raise RuntimeError(AI_ERROR)
+            if not (response.output_text or "").strip():
+                raise RetryableGenerationError(AI_ERROR)
             record_usage(response, model, operation)
-            return response.output_parsed.model_dump_json()
-        response = client.responses.create(**kwargs)
-        if response.status != "completed":
-            logger.error("OpenAI response chưa hoàn tất hoặc không có nội dung.")
-            raise RuntimeError(AI_ERROR)
-        if not (response.output_text or "").strip():
-            raise RetryableGenerationError(AI_ERROR)
-        record_usage(response, model, operation)
-        return response.output_text
-    except OpenAIError as error:
-        logger.error("OpenAI request failed: type={}, HTTP={}, code={}, param={}, message={}",
-                     type(error).__name__, getattr(error, "status_code", None),
-                     getattr(error, "code", None), getattr(error, "param", None),
-                     getattr(error, "message", "")[:500])
-        status = getattr(error, "status_code", None)
-        retryable = isinstance(error, APIConnectionError) or status in (408, 409, 429) or (
-            isinstance(status, int) and status >= 500
-        )
-        safe_error = (RetryableGenerationError if retryable else RuntimeError)(AI_ERROR)
-        safe_error.status_code = status
-        safe_error.error_type = type(error).__name__
-        raise safe_error from None
+            return response.output_text
+        except OpenAIError as error:
+            logger.error("OpenAI request failed: type={}, HTTP={}, code={}, param={}, message={}",
+                         type(error).__name__, getattr(error, "status_code", None),
+                         getattr(error, "code", None), getattr(error, "param", None),
+                         getattr(error, "message", "")[:500])
+            status = getattr(error, "status_code", None)
+            retryable = isinstance(error, APIConnectionError) or status in (408, 409, 429) or (
+                isinstance(status, int) and status >= 500
+            )
+            safe_error = (RetryableGenerationError if retryable else RuntimeError)(AI_ERROR)
+            safe_error.status_code = status
+            safe_error.error_type = type(error).__name__
+            raise safe_error from None
 
 def embed(client, texts, operation="embedding"):
-    response = client.embeddings.create(model=settings.openai_embedding_model,
-                                        input=texts, dimensions=1536)
-    items = sorted(response.data, key=lambda item: item.index)
-    if len(items) != len(texts) or any(len(item.embedding) != 1536 for item in items):
-        raise RuntimeError(AI_ERROR)
-    record_usage(response, settings.openai_embedding_model, operation)
-    return [item.embedding for item in items]
+    with eval_span(operation, {"embedding.model_name": settings.openai_embedding_model}, kind="EMBEDDING"):
+        response = client.embeddings.create(model=settings.openai_embedding_model,
+                                            input=texts, dimensions=1536)
+        items = sorted(response.data, key=lambda item: item.index)
+        if len(items) != len(texts) or any(len(item.embedding) != 1536 for item in items):
+            raise RuntimeError(AI_ERROR)
+        record_usage(response, settings.openai_embedding_model, operation)
+        return [item.embedding for item in items]

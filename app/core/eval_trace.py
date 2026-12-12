@@ -13,6 +13,19 @@ from loguru import logger
 from app.core.config import settings
 
 _capture = ContextVar("eval_capture", default=None)
+_step = ContextVar("eval_step", default=None)
+
+
+def annotate_eval(**attributes):
+    details = _step.get()
+    if details is not None:
+        details.update(attributes)
+
+
+def annotate_eval_pages(sources, key="output_pages"):
+    if _step.get() is not None:
+        annotate_eval(**{key: _source_pages(sources), f"{key}_count": len(sources)})
+
 
 
 @lru_cache(maxsize=1)
@@ -49,6 +62,7 @@ def capture_eval(request, authenticated):
     capture = {
         "requestId": str(request.request_id), "spaceId": space_id,
         "outcome": "error", "sources": [], "synthesisAttempts": 0, "steps": [],
+        "retrievedPages": [],
     }
     token = _capture.set((capture, tracer))
     try:
@@ -88,6 +102,23 @@ def record_eval_sources(sources):
         ]
 
 
+def _source_pages(sources):
+    return list(dict.fromkeys(
+        f"{source['documentId']}:{source['pageNumber']}"
+        for source in sources
+        if type(source.get("documentId")) is int and type(source.get("pageNumber")) is int
+    ))
+
+
+def record_eval_retrieved_sources(sources):
+    active = _capture.get()
+    if active is not None:
+        capture, _ = active
+        capture["retrievedPages"] = list(dict.fromkeys(
+            capture["retrievedPages"] + _source_pages(sources)
+        ))
+
+
 def record_eval_result(outcome):
     active = _capture.get()
     if active is not None:
@@ -98,38 +129,62 @@ def record_eval_result(outcome):
 
 
 @contextmanager
-def eval_span(step, data):
+def eval_span(step, data, *, kind="CHAIN"):
     active = _capture.get()
     if active is None:
         yield None
         return
+
     capture, tracer = active
     started = perf_counter()
+    details = dict(data)
+    if step == "synthesis":
+        details["sourcePages"] = _source_pages(capture["sources"])
+    token = _step.set(details)
     try:
         if tracer is None:
-            yield None
-            return
-
-        from opentelemetry.trace import StatusCode
-
-        attributes = {"mora.request_id": capture["requestId"], "mora.space_id": capture["spaceId"]}
-        for key in ("attempt", "round", "taskIndex", "firstPage", "lastPage"):
-            if type(data.get(key)) is int:
-                attributes[f"mora.{key}"] = data[key]
-        if step == "synthesis":
-            attributes["mora.source_pages"] = [
-                f"{source['documentId']}:{source['pageNumber']}" for source in capture["sources"]
-            ]
-        with tracer.start_as_current_span(
-            step, attributes=attributes, record_exception=False, set_status_on_exception=False,
-        ) as span:
-            try:
-                yield span
-            except Exception:
-                span.set_status(StatusCode.ERROR)
-                raise
-            finally:
-                if step == "chat":
-                    span.set_attribute("mora.outcome", capture["outcome"])
+            yield from _run_step(step, details, capture, None)
+        else:
+            with tracer.start_as_current_span(
+                step, record_exception=False, set_status_on_exception=False,
+            ) as span:
+                yield from _run_step(step, details, capture, span, kind)
     finally:
-        capture["steps"].append({"name": step, "durationMs": round((perf_counter() - started) * 1000, 2)})
+        _step.reset(token)
+        capture["steps"].append({
+            "name": step, **details, "durationMs": round((perf_counter() - started) * 1000, 2),
+        })
+
+
+def _run_step(step, details, capture, span, kind="CHAIN"):
+    try:
+        yield span
+    except Exception as error:
+        details.update(
+            status="error",
+            error_type=getattr(error, "error_type", type(error).__name__),
+        )
+        status_code = getattr(error, "status_code", None)
+        if isinstance(status_code, int):
+            details["http_status"] = status_code
+        raise
+    finally:
+        details.setdefault("status", "ok")
+        if step == "chat":
+            details.update(outcome=capture["outcome"], synthesis_attempts=capture["synthesisAttempts"])
+            if capture.get("model"):
+                details["model"] = capture["model"]
+        elif step == "retrieval":
+            details["retrievedPages"] = capture["retrievedPages"]
+        if span is not None:
+            from opentelemetry.trace import StatusCode
+
+            span.set_attribute("openinference.span.kind", kind)
+            span.set_attribute("mora.request_id", capture["requestId"])
+            span.set_attribute("mora.space_id", capture["spaceId"])
+            field_names = {"sourcePages": "source_pages", "retrievedPages": "retrieved_pages"}
+            for key, value in details.items():
+                if value is not None:
+                    name = key if key.startswith(("llm.", "embedding.")) else f"mora.{field_names.get(key, key)}"
+                    span.set_attribute(name, value)
+            span.set_status(StatusCode.ERROR if details["status"] == "error" else StatusCode.OK)

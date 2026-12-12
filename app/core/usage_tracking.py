@@ -9,6 +9,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
 from app.core.config import settings
+from app.core.eval_trace import annotate_eval
 
 _events: ContextVar[list | None] = ContextVar("usage_events", default=None)
 
@@ -25,7 +26,7 @@ def record_usage(response: Any, model: str, operation: str) -> dict | None:
     usage = getattr(response, "usage", None)
     if events is None or usage is None:
         return None
-    input_tokens = _value(usage, "input_tokens")
+    input_tokens = _value(usage, "input_tokens") or _value(usage, "prompt_tokens")
     output_tokens = _value(usage, "output_tokens")
     total_tokens = _value(usage, "total_tokens") or input_tokens + output_tokens
     cached = _value(getattr(usage, "input_tokens_details", None), "cached_tokens")
@@ -40,6 +41,15 @@ def record_usage(response: Any, model: str, operation: str) -> dict | None:
             "outputTokens": output_tokens, "cachedInputTokens": cached,
             "totalTokens": total_tokens, "estimatedCostVnd": float(cost_vnd),
             "pricingVersion": settings.ai_usage_pricing_version}
+    annotate_eval(**{
+        "llm.token_count.prompt": input_tokens,
+        "llm.token_count.completion": output_tokens,
+        "llm.token_count.total": total_tokens,
+        "llm.token_count.prompt_details.cache_read": cached,
+        "llm.cost.total": float(usd),
+        "estimated_cost_vnd": float(cost_vnd),
+        "pricing_version": settings.ai_usage_pricing_version,
+    })
     events.append(item)
     return item
 

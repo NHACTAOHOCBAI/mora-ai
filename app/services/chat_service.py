@@ -10,7 +10,7 @@ from app.services.openai_service import get_client, generate, AI_ERROR
 from app.core.config import settings
 from app.core.chat_progress import report_progress
 from app.core.chat_logging import active_chat_log
-from app.core.eval_trace import record_eval_result, record_eval_sources
+from app.core.eval_trace import annotate_eval, annotate_eval_pages, eval_span, record_eval_result, record_eval_sources
 from app.services.document_context import (
     DEFAULT_SCOPE, DocumentScope, authorized_catalog,
     verified_citations,
@@ -148,6 +148,7 @@ class MultiAgentOrchestrator:
                     operation="chat_router",
                 )
             except ValidationError:
+                annotate_eval(schema_fallback=True)
                 response = generate(
                     self.client, self.router_model, prompt, system_instruction,
                     RouteIntentSchema, operation="chat_router",
@@ -176,6 +177,7 @@ class MultiAgentOrchestrator:
 
     def retrieval_agent(self, question: str, space_id: int | None, document_ids: list[int]) -> list[dict]:
         if not (space_id and settings.retrieval_enabled and document_ids):
+            annotate_eval(hybrid_skip_reason="retrieval_disabled" if not settings.retrieval_enabled else "missing_scope")
             return []
 
         from app.services.retrieval_service import hybrid_retrieve
@@ -250,12 +252,19 @@ class MultiAgentOrchestrator:
             if first_page is not None:
                 expected_count = len(allowed) * ((last_page or first_page) - first_page + 1)
                 if len(seen) != expected_count:
+                    annotate_eval(reason="incomplete_page_range", received_count=len(seen), expected_count=expected_count)
+                    annotate_eval_pages(normalized, "received_pages")
                     return []
             elif set(document_ids) != {item["documentId"] for item in normalized}:
+                annotate_eval(reason="missing_documents")
+                annotate_eval_pages(normalized, "received_pages")
                 return []
             return normalized
         except (urllib.error.URLError, urllib.error.HTTPError, ValueError, json.JSONDecodeError) as error:
-            raise RuntimeError(AI_ERROR) from None
+            failure = RuntimeError(AI_ERROR)
+            failure.error_type = type(error).__name__
+            failure.status_code = getattr(error, "code", None)
+            raise failure from None
 
     def general_chat_agent(self, question: str, chat_summary: str, history: List[dict]) -> Tuple[str, str]:
         logger.info(f"[General Chat Agent] Answering query using model '{self.chat_model}': '{question}'")
@@ -368,30 +377,35 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
     chat_log = active_chat_log.get()
     t_start = time.perf_counter()
     started_at = time.monotonic()
-    orchestrator = MultiAgentOrchestrator()
+    with eval_span("setup", {}):
+        orchestrator = MultiAgentOrchestrator()
 
-    space_id = request.space_id or request.spaceId
-    document_ids = request.document_ids if request.document_ids is not None else request.documentIds
-    history = [
-        {
-            "sender": h.sender,
-            "text": h.text
-        } for h in request.history
-    ]
+        space_id = request.space_id or request.spaceId
+        document_ids = request.document_ids if request.document_ids is not None else request.documentIds
+        history = [
+            {
+                "sender": h.sender,
+                "text": h.text
+            } for h in request.history
+        ]
 
-    catalog = authorized_catalog(document_ids, request.document_names)
+        catalog = authorized_catalog(document_ids, request.document_names)
+        annotate_eval(documents=list(catalog), history_count=len(history))
     # 1. Router Agent quyết định hướng đi
     if chat_log:
         chat_log.stage = "router"
     t_router_start = time.perf_counter()
-    intent, scope = orchestrator.route_agent(request.question, request.chat_summary or "", history, catalog)
-    plan = getattr(scope, "evidence_plan", None)
-    planner_fallback = intent == "RAG" and not (
-        plan and (
-            any(task.query.strip() for task in plan.tasks)
-            or (plan.clarification_kind == "subject" and (plan.clarification or "").strip())
+    with eval_span("router", {}):
+        intent, scope = orchestrator.route_agent(request.question, request.chat_summary or "", history, catalog)
+        plan = getattr(scope, "evidence_plan", None)
+        planner_fallback = intent == "RAG" and not (
+            plan and (
+                any(task.query.strip() for task in plan.tasks)
+                or (plan.clarification_kind == "subject" and (plan.clarification or "").strip())
+            )
         )
-    )
+        annotate_eval(intent=intent, mode=scope.mode, task_count=len(plan.tasks) if plan else 0,
+                      planner_fallback=planner_fallback)
     t_router = time.perf_counter() - t_router_start
     if chat_log:
         chat_log.emit("routed", intent=intent, mode=scope.mode, step_ms=round(t_router * 1000, 2))
@@ -428,13 +442,18 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
         else:
             plan = plan.model_copy(update={"tasks": [task for task in plan.tasks if task.query.strip()]})
 
-        planned_evidence = execute_plan(
-            orchestrator.client, orchestrator.chat_model, request.question, plan, scope, catalog,
-            request.document_scope_explicit,
-            lambda query, ids: orchestrator.retrieval_agent(query, space_id, ids),
-            started_at=started_at,
-            fetch_pages=lambda ids, first, last: orchestrator.fetch_pages(request, ids, first, last),
-        )
+        with eval_span("retrieval", {}, kind="RETRIEVER"):
+            planned_evidence = execute_plan(
+                orchestrator.client, orchestrator.chat_model, request.question, plan, scope, catalog,
+                request.document_scope_explicit,
+                lambda query, ids: orchestrator.retrieval_agent(query, space_id, ids),
+                started_at=started_at,
+                fetch_pages=lambda ids, first, last: orchestrator.fetch_pages(request, ids, first, last),
+            )
+            annotate_eval_pages(planned_evidence.sources)
+            annotate_eval(coverage_limited=planned_evidence.coverage_limited,
+                          outcome="clarification" if planned_evidence.notice else
+                          ("found" if planned_evidence.sources else "empty"))
         scope_notice = planned_evidence.notice
         filtered_context = [] if scope_notice else planned_evidence.sources
         t_retrieval = time.perf_counter() - t_retrieval_start
@@ -457,10 +476,13 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                 report_progress(request.progress_id or request.request_id, "writing" if attempt == 0 else "rewriting")
                 t_synth_start = time.perf_counter()
                 record_eval_sources(filtered_context)
-                rag_result = orchestrator.synthesis_agent(
-                    request.question, filtered_context, request.chat_summary or "", history,
-                    limitations=planned_evidence.limitations, validation_reason=validation_reason,
-                )
+                with eval_span("synthesis", {"attempt": attempts_count}):
+                    rag_result = orchestrator.synthesis_agent(
+                        request.question, filtered_context, request.chat_summary or "", history,
+                        limitations=planned_evidence.limitations, validation_reason=validation_reason,
+                    )
+                    annotate_eval(outcome="invalid_output" if not rag_result else
+                                  ("generated" if rag_result.get("hasSufficientInfo", True) else "insufficient_context"))
                 t_synth = time.perf_counter() - t_synth_start
                 t_synthesis_total += t_synth
 
@@ -469,16 +491,21 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                     insufficient_reason = "insufficient_context"
                     break
 
-                answer = rag_result.get("answer", "")
-                citations = rag_result.get("citations", [])
-                citations = verified_citations(citations, filtered_context)
-                cited_documents = {item["documentId"] for item in citations}
-                valid = bool(
-                    answer.strip() and citations and (
-                        planned_evidence.limitations
-                        or planned_evidence.required_documents.issubset(cited_documents)
+                with eval_span("citation_validation", {"attempt": attempts_count}):
+                    answer = rag_result.get("answer", "")
+                    citations = rag_result.get("citations", [])
+                    citations = verified_citations(citations, filtered_context)
+                    cited_documents = {item["documentId"] for item in citations}
+                    valid = bool(
+                        answer.strip() and citations and (
+                            planned_evidence.limitations
+                            or planned_evidence.required_documents.issubset(cited_documents)
+                        )
                     )
-                )
+                    annotate_eval_pages(citations, "citation_pages")
+                    annotate_eval(outcome="accepted" if valid else "rejected",
+                                  reason=None if valid else "invalid_citations",
+                                  retry=not valid and attempt + 1 < max_retries)
                 if not valid:
                     qc_status = "failed"
                     missing = sorted(planned_evidence.required_documents - cited_documents)
@@ -493,10 +520,14 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                 # Evaluator Agent kiểm QC câu trả lời
                 report_progress(request.progress_id or request.request_id, "checking")
                 t_eval_start = time.perf_counter()
-                evaluation = orchestrator.evaluator_agent(answer, filtered_context)
-                score = evaluation.score if evaluation is not None else None
-                is_faithful = evaluation is not None and evaluation.is_faithful
-                accepted = score is not None and score >= 0.7 and is_faithful
+                with eval_span("evaluator", {"attempt": attempts_count}):
+                    evaluation = orchestrator.evaluator_agent(answer, filtered_context)
+                    score = evaluation.score if evaluation is not None else None
+                    is_faithful = evaluation is not None and evaluation.is_faithful
+                    accepted = score is not None and score >= 0.7 and is_faithful
+                    annotate_eval(score=score, faithful=is_faithful, status="error" if score is None else "ok",
+                                  outcome="error" if score is None else ("accepted" if accepted else "rejected"),
+                                  retry=score is not None and not accepted and attempt + 1 < max_retries)
                 t_eval = time.perf_counter() - t_eval_start
                 t_eval_total += t_eval
 
@@ -527,7 +558,8 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
             chat_log.attempts = 1
         report_progress(request.progress_id or request.request_id, "writing")
         t_synth_start = time.perf_counter()
-        answer, _ = orchestrator.general_chat_agent(request.question, request.chat_summary or "", history)
+        with eval_span("general_chat", {}):
+            answer, _ = orchestrator.general_chat_agent(request.question, request.chat_summary or "", history)
         t_synthesis_total += time.perf_counter() - t_synth_start
     elif not is_rag_success:
         if qc_status == "failed" and insufficient_reason is None:
@@ -552,55 +584,58 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
         )
 
     # Map và deduplicate citations sang DTO Citation (gom các quote cùng trang)
-    unique_citations = {}
-    for c in citations:
-        page_num = c.get("pageNumber")
-        if page_num is None:
-            continue
-        doc_id = c.get("documentId")
-        doc_name = c.get("documentName")
-        quote = (c.get("quote") or "").strip()
-        key = (doc_id, doc_name, page_num)
+    with eval_span("finalize", {}):
+        unique_citations = {}
+        for c in citations:
+            page_num = c.get("pageNumber")
+            if page_num is None:
+                continue
+            doc_id = c.get("documentId")
+            doc_name = c.get("documentName")
+            quote = (c.get("quote") or "").strip()
+            key = (doc_id, doc_name, page_num)
 
-        if key not in unique_citations:
-            unique_citations[key] = {
-                "pageNumber": page_num,
-                "documentId": doc_id,
-                "documentName": doc_name,
-                "quotes": [quote] if quote else []
-            }
-        else:
-            if quote and quote not in unique_citations[key]["quotes"]:
-                unique_citations[key]["quotes"].append(quote)
+            if key not in unique_citations:
+                unique_citations[key] = {
+                    "pageNumber": page_num,
+                    "documentId": doc_id,
+                    "documentName": doc_name,
+                    "quotes": [quote] if quote else []
+                }
+            else:
+                if quote and quote not in unique_citations[key]["quotes"]:
+                    unique_citations[key]["quotes"].append(quote)
 
-    citations_mapped = [
-        Citation(
-            pageNumber=item["pageNumber"],
-            quote="\n---\n".join(item["quotes"]),
-            documentId=item["documentId"],
-            documentName=item["documentName"]
+        citations_mapped = [
+            Citation(
+                pageNumber=item["pageNumber"],
+                quote="\n---\n".join(item["quotes"]),
+                documentId=item["documentId"],
+                documentName=item["documentName"]
+            )
+            for item in unique_citations.values()
+        ]
+
+        outcome = "answered"
+        if not (intent == "GENERAL" or is_rag_success):
+            outcome = "clarification" if scope_notice else "insufficient_evidence"
+        elif planned_evidence and planned_evidence.coverage_limited:
+            outcome = "partial_coverage"
+        annotate_eval(outcome=outcome, reason=insufficient_reason, qc_status=qc_status)
+        annotate_eval_pages(list(unique_citations.values()), "citation_pages")
+        record_eval_result(outcome)
+        response = ChatResponse(
+            answerFound=intent == "GENERAL" or is_rag_success,
+            answer=answer,
+            citations=citations_mapped,
         )
-        for item in unique_citations.values()
-    ]
 
-    outcome = "answered"
-    if not (intent == "GENERAL" or is_rag_success):
-        outcome = "clarification" if scope_notice else "insufficient_evidence"
-    elif planned_evidence and planned_evidence.coverage_limited:
-        outcome = "partial_coverage"
-    record_eval_result(outcome)
-    response = ChatResponse(
-        answerFound=intent == "GENERAL" or is_rag_success,
-        answer=answer,
-        citations=citations_mapped,
-    )
-
-    if chat_log:
-        chat_log.emit("completed", outcome=outcome, reason=insufficient_reason or "none",
-                      stage="response", attempts=chat_log.attempts, citations=len(response.citations),
-                      router_ms=round(t_router * 1000, 2), retrieval_ms=round(t_retrieval * 1000, 2),
-                      synthesis_ms=round(t_synthesis_total * 1000, 2), evaluator_ms=round(t_eval_total * 1000, 2),
-                      **chat_log.previews(answer=response.answer))
+        if chat_log:
+            chat_log.emit("completed", outcome=outcome, reason=insufficient_reason or "none",
+                          stage="response", attempts=chat_log.attempts, citations=len(response.citations),
+                          router_ms=round(t_router * 1000, 2), retrieval_ms=round(t_retrieval * 1000, 2),
+                          synthesis_ms=round(t_synthesis_total * 1000, 2), evaluator_ms=round(t_eval_total * 1000, 2),
+                          **chat_log.previews(answer=response.answer))
     return response
 
 

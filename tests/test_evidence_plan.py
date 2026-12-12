@@ -21,13 +21,17 @@ class EvidencePlanTests(unittest.TestCase):
             page(10, "Cấu trúc lưu trữ." * 100),
             page(9, "Lưu trạng thái CPU khi xử lý ngắt.", 2),
         ]
-        with patch.object(evidence_plan, "generate") as generate:
+        with (
+            patch.object(evidence_plan, "generate") as generate,
+            patch.object(evidence_plan, "record_eval_retrieved_sources") as record_sources,
+        ):
             result = self.execute([
                 {"action": "search", "query": "Hệ điều hành lưu trạng thái CPU khi xử lý ngắt"},
             ], pages)
         self.assertEqual(9, result.sources[0]["pageNumber"])
         self.assertTrue(all(source["documentId"] == 1 for source in result.sources))
         self.assertLessEqual(len(result.sources), 5)
+        self.assertEqual(9, record_sources.call_args.args[0][0]["pageNumber"])
         generate.assert_not_called()
 
     def test_router_scope_question_does_not_block_a_clear_factual_search(self):

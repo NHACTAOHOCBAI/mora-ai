@@ -3,6 +3,7 @@ from loguru import logger
 from openai import OpenAI
 from app.services.openai_service import embed
 from app.core.config import settings
+from app.core.eval_trace import annotate_eval, annotate_eval_pages, eval_span
 from app.services.vector_service import vector_store
 
 _ranker = None
@@ -16,6 +17,7 @@ def get_ranker():
             logger.info("Khởi tạo FlashRank Re-ranker (ms-marco-TinyBERT-L-2-v2) thành công!")
         except Exception as e:
             logger.warning(f"Không thể khởi tạo FlashRank: {e}. Sẽ sử dụng RRF scoring dự phòng.")
+            annotate_eval(status="error", error_type=type(e).__name__, reason="ranker_unavailable")
             _ranker = False
     return _ranker if _ranker is not False else None
 
@@ -76,54 +78,72 @@ def hybrid_retrieve(
     # 2. Dense Search (Qdrant) & Sparse Search (BM25)
     dense_hits = []
     if query_vector:
-        dense_hits = vector_store.search_dense(
+        with eval_span("dense_search", {"limit": settings.retrieval_dense_limit}, kind="RETRIEVER"):
+            dense_hits = vector_store.search_dense(
+                space_id=space_id,
+                query_vector=query_vector,
+                limit=settings.retrieval_dense_limit,
+                document_ids=document_ids
+            )
+
+            annotate_eval_pages(dense_hits)
+    else:
+        annotate_eval(dense_skip_reason="empty_embedding")
+
+    with eval_span("sparse_search", {"limit": settings.retrieval_sparse_limit}, kind="RETRIEVER"):
+        sparse_hits = vector_store.search_sparse(
             space_id=space_id,
-            query_vector=query_vector,
-            limit=settings.retrieval_dense_limit,
+            query=query,
+            limit=settings.retrieval_sparse_limit,
             document_ids=document_ids
         )
 
-    sparse_hits = vector_store.search_sparse(
-        space_id=space_id,
-        query=query,
-        limit=settings.retrieval_sparse_limit,
-        document_ids=document_ids
-    )
+        annotate_eval_pages(sparse_hits)
 
     logger.info(f"[Retrieval Agent] Tìm thấy {len(dense_hits)} Dense hits và {len(sparse_hits)} Sparse hits.")
 
     # 3. RRF Fusion
-    merged_candidates = rrf_merge(dense_hits, sparse_hits, top_n=20)
+    with eval_span("rrf_merge", {}):
+        merged_candidates = rrf_merge(dense_hits, sparse_hits, top_n=20)
+        annotate_eval_pages(merged_candidates)
     if not merged_candidates:
         logger.warning(f"[Retrieval Agent] Không tìm thấy chunk nào trong Vector Store cho Space {space_id}.")
         return []
 
     # 4. Stage 2: Re-ranking với FlashRank
-    active_ranker = get_ranker()
+    with eval_span("ranker_lookup", {}):
+        active_ranker = get_ranker()
+        annotate_eval(available=active_ranker is not None)
     if active_ranker and len(merged_candidates) > 1:
         try:
-            from flashrank import RerankRequest
-            passages = [
-                {
-                    "id": item["chunkId"],
-                    "text": item.get("enrichedContent") or item.get("content", ""),
-                    "meta": item
-                }
-                for item in merged_candidates
-            ]
-            rerank_request = RerankRequest(query=query, passages=passages)
-            rerank_results = active_ranker.rerank(rerank_request)
+            with eval_span("rerank", {"limit": target_top_k}):
+                from flashrank import RerankRequest
+                passages = [
+                    {
+                        "id": item["chunkId"],
+                        "text": item.get("enrichedContent") or item.get("content", ""),
+                        "meta": item
+                    }
+                    for item in merged_candidates
+                ]
+                rerank_request = RerankRequest(query=query, passages=passages)
+                rerank_results = active_ranker.rerank(rerank_request)
 
-            final_chunks = []
-            for hit in rerank_results[:target_top_k]:
-                meta = hit["meta"]
-                meta["rerank_score"] = float(hit["score"])
-                final_chunks.append(meta)
+                final_chunks = []
+                for hit in rerank_results[:target_top_k]:
+                    meta = hit["meta"]
+                    meta["rerank_score"] = float(hit["score"])
+                    final_chunks.append(meta)
 
-            logger.info(f"[Retrieval Agent] FlashRank Re-ranker hoàn tất. Đã chọn {len(final_chunks)} chunks tinh hoa nhất.")
-            return final_chunks
+                logger.info(f"[Retrieval Agent] FlashRank Re-ranker hoàn tất. Đã chọn {len(final_chunks)} chunks tinh hoa nhất.")
+                annotate_eval_pages(final_chunks)
+                return final_chunks
         except Exception as e:
+            annotate_eval(rerank_fallback="rerank_error")
             logger.error(f"[Retrieval Agent] Lỗi trong quá trình FlashRank re-ranking: {e}. Sử dụng kết quả RRF.", exc_info=True)
+
+    else:
+        annotate_eval(rerank_fallback="too_few_candidates" if active_ranker else "ranker_unavailable")
 
     final_chunks = merged_candidates[:target_top_k]
     logger.info(f"[Retrieval Agent] Đã chọn Top {len(final_chunks)} chunks theo điểm RRF.")
