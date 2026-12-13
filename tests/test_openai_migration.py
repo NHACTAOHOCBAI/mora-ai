@@ -55,7 +55,7 @@ class OpenAiMigrationTests(unittest.TestCase):
                     "rag_generation": {"answer": "Câu trả lời", "hasSufficientInfo": True, "citations": [
                         {"documentId": 12, "pageNumber": 5, "quote": source["content"]},
                     ]},
-                    "rag_evaluation": {"is_faithful": True, "hallucinations": [], "score": 1},
+                    "rag_evaluation": {"is_complete": True, "missing_points": [], "numerical_consistency": "not_applicable", "numerical_errors": [], "is_faithful": True, "hallucinations": [], "score": 1},
                 }[operation])
                 store.search_dense.return_value = [
                     {"chunkId": "other", "documentId": 12, "pageNumber": 2, "content": "Điều kiện của định lý Bayes."}
@@ -201,7 +201,7 @@ class OpenAiMigrationTests(unittest.TestCase):
         ):
             generate.side_effect = [
                 json.dumps({"answer": "Answer", "citations": [citation, citation], "hasSufficientInfo": True}),
-                json.dumps({"is_faithful": True, "hallucinations": [], "score": 1.0}),
+                json.dumps({"is_complete": True, "missing_points": [], "numerical_consistency": "not_applicable", "numerical_errors": [], "is_faithful": True, "hallucinations": [], "score": 1.0}),
                 "Summary",
             ]
             response = self.client.post("/api/chat", json={
@@ -258,7 +258,7 @@ class OpenAiMigrationTests(unittest.TestCase):
             fetch.return_value.__enter__.return_value = page_response
             generate.side_effect = [
                 json.dumps({"answer": "Explanation", "citations": [citation], "hasSufficientInfo": True}),
-                json.dumps({"is_faithful": True, "hallucinations": [], "score": 1.0}),
+                json.dumps({"is_complete": True, "missing_points": [], "numerical_consistency": "not_applicable", "numerical_errors": [], "is_faithful": True, "hallucinations": [], "score": 1.0}),
             ]
             response = self.client.post("/api/chat", json={
                 "question": "Explain page 2", "history": [], "space_id": 1,
@@ -546,7 +546,7 @@ class OpenAiMigrationTests(unittest.TestCase):
                 generate.side_effect = [
                     json.dumps({"intent": "RAG", "evidence_plan": plan}),
                     json.dumps({"answer": "Saved lesson", "citations": [citation], "hasSufficientInfo": True}),
-                    json.dumps({"is_faithful": True, "hallucinations": [], "score": 1}),
+                    json.dumps({"is_complete": True, "missing_points": [], "numerical_consistency": "not_applicable", "numerical_errors": [], "is_faithful": True, "hallucinations": [], "score": 1}),
                 ]
                 response = self.client.post("/api/chat", json={
                     "question": "Saved lesson", "spaceId": 1, "documentIds": [7], "history": [],

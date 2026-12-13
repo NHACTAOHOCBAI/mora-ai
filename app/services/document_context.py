@@ -3,6 +3,8 @@
 from collections import defaultdict
 from itertools import islice
 import json
+import re
+import unicodedata
 from typing import Literal
 
 from pydantic import BaseModel
@@ -116,28 +118,87 @@ def _page_groups(pages):
         yield group
 
 
+DIAGRAM_LABEL = "[MÔ TẢ SƠ ĐỒ / HÌNH ẢNH]"
+
+
 def _normalize(text):
-    return " ".join(text.split())
+    return " ".join(unicodedata.normalize("NFC", text).split())
+
+
+def _contains_fragment(text, fragment):
+    # Do not turn "pkt10" into "pkt1" or "0,53" into "0,5" by cropping the quote.
+    if fragment not in text:
+        return False
+    left = r"(?<!\w)(?<!\d[.,])" if fragment[0].isdigit() else ""
+    right = r"(?!\w|[.,]\d)" if fragment[-1].isdigit() else ""
+    return re.search(left + re.escape(fragment) + right, text) is not None
+
+
+def _match_quote(quote, source):
+    text = _normalize(source["text"])
+    # A saved page can contain both ordinary text and a generated diagram description.
+    before, marker, description = text.partition(DIAGRAM_LABEL)
+    if source.get("chunkType") == "DIAGRAM" and not marker:
+        before, description = "", text
+    if not quote.startswith(DIAGRAM_LABEL) and _contains_fragment(before, quote):
+        return quote
+    fragment = quote.removeprefix(DIAGRAM_LABEL).strip()
+    if fragment and not fragment.startswith(DIAGRAM_LABEL) and _contains_fragment(description, fragment):
+        return f"{DIAGRAM_LABEL} {fragment}"
+    return None
+
+
+def check_citations(citations, sources):
+    """Return grounded citations and local diagnostics. Source IDs are scoped to this context."""
+    by_id = {f"S{i}": source for i, source in enumerate(sources, 1)}
+    pages = defaultdict(list)
+    for sid, source in by_id.items():
+        pages[source["documentId"], source["pageNumber"]].append(sid)
+    documents = {doc for doc, _ in pages}
+    verified, rejected = [], []
+    for index, citation in enumerate(citations):
+        sid = citation.get("sourceId")
+        doc, page = citation.get("documentId"), citation.get("pageNumber")
+        quote = _normalize(citation.get("quote") or "")
+        candidates = [sid] if sid in by_id else pages.get((doc, page), [])
+        if not quote or quote == DIAGRAM_LABEL:
+            reason = "empty_quote"
+        elif sid is not None and sid not in by_id:
+            reason = "unknown_source"
+        elif sid is not None and any(
+            citation.get(key) is not None and citation[key] != by_id[sid].get(key)
+            for key in ("documentId", "pageNumber", "documentName")
+        ):
+            reason = "source_metadata_mismatch"
+        elif sid is None and doc not in documents:
+            reason = "document_not_found"
+        elif not candidates:
+            reason = "page_not_found"
+        else:
+            matched = None
+            for candidate in candidates:
+                source = by_id[candidate]
+                matched = _match_quote(quote, source)
+                if matched:
+                    verified.append({
+                        "documentId": source["documentId"], "pageNumber": source["pageNumber"],
+                        "documentName": source.get("documentName"), "quote": matched, "sourceId": candidate,
+                    })
+                    break
+            if matched:
+                continue
+            reason = "quote_not_found"
+        issue = {"index": index, "reason": reason, "sourceId": sid, "documentId": doc,
+                 "pageNumber": page, "quote": quote[:240]}
+        if len(candidates) == 1 and (sid is None or sid in by_id):
+            issue["chunkId"] = by_id[candidates[0]].get("chunkId")
+        rejected.append(issue)
+    return verified, rejected
 
 
 def verified_citations(citations, sources):
-    index = defaultdict(list)
-    for source in sources:
-        index[source["documentId"], source["pageNumber"]].append(source)
-    verified = []
-    for citation in citations:
-        quote = _normalize(citation.get("quote") or "")
-        if not quote:
-            continue
-        key = (citation.get("documentId"), citation.get("pageNumber"))
-        for source in index.get(key, []):
-            if quote in _normalize(source["text"]):
-                verified.append({
-                    "documentId": source["documentId"], "pageNumber": source["pageNumber"],
-                    "documentName": source["documentName"], "quote": quote,
-                })
-                break
-    return verified
+    verified, _ = check_citations(citations, sources)
+    return [{k: v for k, v in item.items() if k != "sourceId"} for item in verified]
 
 
 def prepare_document_context(

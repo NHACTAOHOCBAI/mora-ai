@@ -45,10 +45,10 @@ class EvalTraceTests(unittest.TestCase):
         orchestrator.retrieval_agent.return_value = [source, extra, source] if has_source else []
         orchestrator.fetch_pages.return_value = []
         orchestrator.synthesis_agent.side_effect = [
-            {"answer": "Interrupt.", "citations": []},
+            {"answer": "Interrupt.", "citations": [{"sourceId": "S1", "quote": "private invalid quote"}]},
             {"answer": source["text"], "citations": [{**source, "quote": source["text"]}]},
         ]
-        orchestrator.evaluator_agent.return_value = Mock(score=1, is_faithful=True)
+        orchestrator.evaluator_agent.return_value = Mock(score=1, is_complete=True, missing_points=[], numerical_consistency="not_applicable", numerical_errors=[], is_faithful=True)
         with (
             patch.object(eval_trace.settings, "eval_space_id", 14),
             patch.object(eval_trace.settings, "eval_capture_dir", directory),
@@ -99,6 +99,12 @@ class EvalTraceTests(unittest.TestCase):
         for attempt, span in enumerate((first, second), 1):
             self.assertEqual(span.attributes["mora.attempt"], attempt)
             self.assertEqual(span.attributes["mora.source_pages"], ("1:1",))
+        details = [step["citationDetails"] for step in capture["steps"] if step["name"] == "citation_validation"]
+        self.assertEqual(details[0]["rejected"][0]["quote"], "private invalid quote")
+        self.assertEqual(details[0]["rejected"][0]["reason"], "quote_not_found")
+        self.assertEqual(details[1]["accepted"][0]["sourceId"], "S1")
+        self.assertEqual(capture["sources"][0]["sourceId"], "S1")
+        self.assertFalse(any("private invalid quote" in str(dict(span.attributes)) for span in spans))
         self.assertTrue(checks[0].attributes["mora.retry"])
         self.assertFalse(checks[1].attributes["mora.retry"])
         self.assertEqual(chat.attributes["mora.synthesis_attempts"], 2)

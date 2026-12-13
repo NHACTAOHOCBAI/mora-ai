@@ -206,7 +206,7 @@ class EvidencePlanTests(unittest.TestCase):
                                                  {**second, "quote": second["text"]},
                                                  {"documentId": 1, "pageNumber": 99, "quote": "Invented source"}]})
             self.assertEqual("rag_evaluation", operation)
-            return '{"is_faithful":true,"score":1,"hallucinations":[]}'
+            return '{"is_complete":true,"missing_points":[],"numerical_consistency":"not_applicable","numerical_errors":[],"is_faithful":true,"score":1,"hallucinations":[]}'
 
         with (
             patch.object(chat_service, "get_client", return_value=Mock()),

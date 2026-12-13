@@ -28,15 +28,23 @@ _GENERIC = {tuple(label.split()) for label in (
 _CODE = re.compile(r"(?=.*\d)(?=.*[^\W\d_]|.*/)\w+(?:[./-]\w+)*")
 
 
-def match_table(query, item):
-    if item.get("chunkType") != "TABLE":
-        return None
-    lines = [line.strip() for line in (item.get("content") or "").splitlines() if line.strip()]
+def parse_table(text):
+    """Return the original lines so reranking and citations retain exact text."""
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
     if len(lines) < 3 or not all(line.startswith("|") and line.endswith("|") for line in lines):
         return None
     separators = lines[1][1:-1].split("|")
     if (len(separators) < 2 or any(not re.fullmatch(r":?-+:?", cell.strip()) for cell in separators)
             or any(line.count("|") != len(separators) + 1 for line in lines)):
+        return None
+    return lines
+
+
+def match_table(query, item):
+    if item.get("chunkType") != "TABLE":
+        return None
+    lines = parse_table(item.get("content"))
+    if not lines:
         return None
 
     tokens = _tokens(query)

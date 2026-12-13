@@ -38,7 +38,7 @@ class DocumentContextTests(unittest.TestCase):
                     ]
                     return json.dumps({"answer": "Supported answer", "citations": citations,
                                        "hasSufficientInfo": True})
-                return json.dumps({"is_faithful": True, "score": 1, "hallucinations": []})
+                return json.dumps({"is_complete": True, "missing_points": [], "numerical_consistency": "not_applicable", "numerical_errors": [], "is_faithful": True, "score": 1, "hallucinations": []})
 
             generate.side_effect = model
             response = chat_service.generate_chat_response(ChatRequest(
@@ -194,7 +194,7 @@ class PipelineContractTests(unittest.TestCase):
                 patch.object(chat_service.MultiAgentOrchestrator, "retrieval_agent", return_value=sources),
                 patch.object(chat_service.MultiAgentOrchestrator, "fetch_pages") as fetch,
                 patch.object(chat_service.MultiAgentOrchestrator, "evaluator_agent", return_value=chat_service.EvaluationSchema(
-                    is_faithful=True, score=1.0, hallucinations=[],
+                    is_complete=True, missing_points=[], numerical_consistency="not_applicable", numerical_errors=[], is_faithful=True, score=1.0, hallucinations=[],
                 )) as evaluate,
                 patch.object(chat_service.MultiAgentOrchestrator, "synthesis_agent") as synthesize,
             ):
@@ -208,7 +208,7 @@ class PipelineContractTests(unittest.TestCase):
                 self.assertEqual(len(response.citations), 2 if repaired else 0)
                 self.assertEqual(synthesize.call_count, 2)
                 self.assertIs(synthesize.call_args_list[0].args[1], synthesize.call_args_list[1].args[1])
-                self.assertIn("[2]", synthesize.call_args.kwargs["validation_reason"])
+                self.assertEqual([2], synthesize.call_args.kwargs["validation_reason"]["missingDocumentIds"])
                 self.assertEqual(evaluate.call_count, int(repaired))
                 fetch.assert_not_called()
 
@@ -222,9 +222,9 @@ class PipelineContractTests(unittest.TestCase):
         valid = {"answer": "Answer", "citations": [citation], "hasSufficientInfo": True}
         invalid = {**valid, "citations": []}
         rejected = chat_service.EvaluationSchema(
-            is_faithful=False, score=0.4, hallucinations=["Private evaluator feedback"],
+            is_complete=True, missing_points=[], numerical_consistency="not_applicable", numerical_errors=[], is_faithful=False, score=0.4, hallucinations=["Private evaluator feedback"],
         )
-        accepted = chat_service.EvaluationSchema(is_faithful=True, score=0.9, hallucinations=[])
+        accepted = chat_service.EvaluationSchema(is_complete=True, missing_points=[], numerical_consistency="not_applicable", numerical_errors=[], is_faithful=True, score=0.9, hallucinations=[])
         for first, verdicts, found, evaluations in (
             (valid, [rejected, accepted], True, 2),
             (valid, [rejected, rejected], False, 2),
@@ -259,7 +259,8 @@ class PipelineContractTests(unittest.TestCase):
                 self.assertEqual(evaluator.call_count, evaluations)
                 self.assertEqual(synthesis.call_args_list[0].args, synthesis.call_args_list[1].args)
                 if first is valid:
-                    self.assertEqual(synthesis.call_args.kwargs["validation_reason"], "Private evaluator feedback")
+                    self.assertEqual(synthesis.call_args.kwargs["validation_reason"]["unsupportedClaims"],
+                                     ["Private evaluator feedback"])
                     self.assertTrue(any("chat.retry" in line and "evaluator_unsupported" in line for line in lines))
                 self.assertFalse(any("Private evaluator feedback" in line for line in lines))
 

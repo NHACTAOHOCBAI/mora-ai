@@ -122,9 +122,9 @@ def record_eval_sources(sources):
         capture, _ = active
         capture["synthesisAttempts"] += 1
         capture["sources"] = [
-            {key: source[key] for key in ("documentId", "pageNumber", "text", "evidenceTask",
-                                          "chunkId", "chunkType") if key in source}
-            for source in sources
+            {"sourceId": f"S{i}", **{key: source[key] for key in ("documentId", "pageNumber", "text", "evidenceTask",
+                                          "chunkId", "chunkType") if key in source}}
+            for i, source in enumerate(sources, 1)
         ]
 
 
@@ -214,7 +214,8 @@ def _run_step(step, details, capture, span, kind="CHAIN"):
             span.set_attribute("mora.space_id", capture["spaceId"])
             field_names = {"sourcePages": "source_pages", "retrievedPages": "retrieved_pages"}
             for key, value in details.items():
-                if value is not None:
+                # Local validation details may include excerpts. Never export them to OTLP.
+                if value is not None and key not in {"citationDetails", "tableDetails", "missing_points", "numerical_errors"}:
                     name = key if key.startswith(("llm.", "embedding.")) else f"mora.{field_names.get(key, key)}"
                     span.set_attribute(name, json.dumps(value) if key == "chunks" else value)
             span.set_status(StatusCode.ERROR if details["status"] == "error" else StatusCode.OK)
