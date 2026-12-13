@@ -14,12 +14,37 @@ from app.core.config import settings
 
 _capture = ContextVar("eval_capture", default=None)
 _step = ContextVar("eval_step", default=None)
+_AI_ROOT = Path(__file__).resolve().parents[2]
+
+
+def capture_directory(configured):
+    """Resolve relative capture paths from the shared workspace, like the runner."""
+    path = (_AI_ROOT.parent / configured).resolve()
+    # Older launch instructions used the terminal's working directory.
+    if path == _AI_ROOT / "eval" / "captures":
+        return _AI_ROOT.parent / "eval" / "captures"
+    return path
 
 
 def annotate_eval(**attributes):
     details = _step.get()
     if details is not None:
         details.update(attributes)
+
+
+def annotate_chunks(items, score_key=None, decisions=None):
+    if _step.get() is None:
+        return
+    chunks = []
+    for rank, item in enumerate(items, 1):
+        chunk = {key: item.get(key) for key in ("chunkId", "documentId", "pageNumber", "chunkType")}
+        chunk["rank"] = rank
+        if score_key and score_key in item:
+            chunk["score"] = float(item[score_key])
+        if decisions:
+            chunk["decision"] = decisions.get(item.get("chunkId"))
+        chunks.append(chunk)
+    annotate_eval(chunks=chunks)
 
 
 def annotate_eval_pages(sources, key="output_pages"):
@@ -74,7 +99,7 @@ def capture_eval(request, authenticated):
         _capture.reset(token)
         temporary = None
         try:
-            directory = Path(settings.eval_capture_dir)
+            directory = capture_directory(settings.eval_capture_dir)
             directory.mkdir(parents=True, exist_ok=True)
             with NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory,
                                     suffix=".tmp", delete=False) as stream:
@@ -97,7 +122,8 @@ def record_eval_sources(sources):
         capture, _ = active
         capture["synthesisAttempts"] += 1
         capture["sources"] = [
-            {key: source.get(key) for key in ("documentId", "pageNumber", "text", "evidenceTask")}
+            {key: source[key] for key in ("documentId", "pageNumber", "text", "evidenceTask",
+                                          "chunkId", "chunkType") if key in source}
             for source in sources
         ]
 
@@ -138,6 +164,10 @@ def eval_span(step, data, *, kind="CHAIN"):
     capture, tracer = active
     started = perf_counter()
     details = dict(data)
+    parent = _step.get() or {}
+    for key in ("round", "taskIndex"):
+        if key in parent:
+            details.setdefault(key, parent[key])
     if step == "synthesis":
         details["sourcePages"] = _source_pages(capture["sources"])
     token = _step.set(details)
@@ -186,5 +216,5 @@ def _run_step(step, details, capture, span, kind="CHAIN"):
             for key, value in details.items():
                 if value is not None:
                     name = key if key.startswith(("llm.", "embedding.")) else f"mora.{field_names.get(key, key)}"
-                    span.set_attribute(name, value)
+                    span.set_attribute(name, json.dumps(value) if key == "chunks" else value)
             span.set_status(StatusCode.ERROR if details["status"] == "error" else StatusCode.OK)

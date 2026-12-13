@@ -193,6 +193,7 @@ class MultiAgentOrchestrator:
             {
                 "pageNumber": chunk.get("pageNumber", 1),
                 "text": chunk.get("content") or "",
+                **{key: chunk[key] for key in ("chunkId", "chunkType") if key in chunk},
                 "documentName": chunk.get("documentName", ""),
                 "documentId": chunk.get("documentId"),
                 "sectionPath": chunk.get("sectionPath", ""),

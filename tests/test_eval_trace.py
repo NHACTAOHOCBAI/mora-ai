@@ -18,6 +18,14 @@ from app.services.evidence_plan import EvidencePlan, EvidenceTask
 
 
 class EvalTraceTests(unittest.TestCase):
+    def test_capture_directory_is_shared_with_runner(self):
+        root = Path(__file__).resolve().parents[2]
+        expected = root / "eval" / "captures"
+        for directory in ("eval/captures", expected, root / "mora-ai" / "eval" / "captures"):
+            self.assertEqual(eval_trace.capture_directory(directory), expected)
+        with TemporaryDirectory() as custom:
+            self.assertEqual(eval_trace.capture_directory(custom), Path(custom).resolve())
+
     def run_chat(self, directory, tracer, *, space_id=14, has_source=True):
         request = ChatRequest(
             question="How does I/O signal completion?", request_id=uuid4(), history=[],

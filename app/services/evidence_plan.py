@@ -13,7 +13,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 from loguru import logger
 
-from app.core.eval_trace import annotate_eval, annotate_eval_pages, eval_span, record_eval_retrieved_sources
+from app.core.eval_trace import annotate_chunks, annotate_eval, annotate_eval_pages, eval_span, record_eval_retrieved_sources
 from app.services.document_context import (
     CHOOSE_DOCUMENT, DIRECT_CONTEXT_CHARS, MAX_EXCERPT_CHARS, MAX_GROUPS, NARROW_SCOPE,
     DocumentScope, Excerpt, _page_groups, select_document_ids, select_pages, verified_citations,
@@ -213,6 +213,7 @@ def execute_plan(client, model, question, plan, scope, catalog, explicit, search
 
     budget = ReadBudget((started_at if started_at is not None else time.monotonic()) + RETRIEVAL_SECONDS)
     seen = set()
+    kept_chunks = {}
     hit_read_limit = False
     tasks = plan.tasks or [
         EvidenceTask(action="search" if scope.mode == "targeted" else "read", query=question.strip()[:500]),
@@ -280,9 +281,19 @@ def execute_plan(client, model, question, plan, scope, catalog, explicit, search
                         sources = _search_sources(search, task, task_catalog, lambda: load_pages(task_catalog))
 
                     record_eval_retrieved_sources(sources)
-                    kept = 0
+                    kept = []
                     for source in sources:
                         if source["documentId"] not in task_catalog or not source["text"].strip():
+                            continue
+                        key = (source["documentId"], source.get("chunkId"))
+                        previous = kept_chunks.get(key)
+                        if previous is not None:
+                            # Share a retrieved chunk across subtasks without charging its text twice.
+                            label = "\n" + task.query
+                            if len(label) <= budget.chars:
+                                previous["evidenceTask"] += label
+                                budget.chars -= len(label)
+                            kept.append(previous)
                             continue
                         cost = len(source["text"]) + len(task.query) + 128
                         if cost > budget.chars:
@@ -290,9 +301,13 @@ def execute_plan(client, model, question, plan, scope, catalog, explicit, search
                             limitation = "Đã chạm giới hạn ngữ cảnh trước khi đưa hết căn cứ vào câu trả lời."
                             break
                         budget.chars -= cost
-                        result.sources.append({**source, "evidenceTask": task.query})
-                        kept += 1
-                    annotate_eval_pages(result.sources[-kept:] if kept else [], "kept_pages")
+                        evidence = {**source, "evidenceTask": task.query}
+                        result.sources.append(evidence)
+                        if source.get("chunkId"):
+                            kept_chunks[key] = evidence
+                        kept.append(evidence)
+                    annotate_chunks(kept)
+                    annotate_eval_pages(kept, "kept_pages")
                     annotate_eval(outcome="limited" if limitation else ("found" if kept else "empty"))
                     if limitation or not kept:
                         round_missing = True

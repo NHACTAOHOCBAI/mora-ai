@@ -3,8 +3,9 @@ from loguru import logger
 from openai import OpenAI
 from app.services.openai_service import embed
 from app.core.config import settings
-from app.core.eval_trace import annotate_eval, annotate_eval_pages, eval_span
+from app.core.eval_trace import annotate_chunks, annotate_eval, annotate_eval_pages, eval_span
 from app.services.vector_service import vector_store
+from app.services.table_evidence import match_table, select_evidence
 
 _ranker = None
 
@@ -87,6 +88,7 @@ def hybrid_retrieve(
             )
 
             annotate_eval_pages(dense_hits)
+            annotate_chunks(dense_hits, "score")
     else:
         annotate_eval(dense_skip_reason="empty_embedding")
 
@@ -99,13 +101,17 @@ def hybrid_retrieve(
         )
 
         annotate_eval_pages(sparse_hits)
+        annotate_chunks(sparse_hits, "score")
 
     logger.info(f"[Retrieval Agent] Tìm thấy {len(dense_hits)} Dense hits và {len(sparse_hits)} Sparse hits.")
 
     # 3. RRF Fusion
     with eval_span("rrf_merge", {}):
-        merged_candidates = rrf_merge(dense_hits, sparse_hits, top_n=20)
+        allowed = set(document_ids) if document_ids is not None else None
+        merged_candidates = [item for item in rrf_merge(dense_hits, sparse_hits, top_n=20)
+                             if allowed is None or item["documentId"] in allowed]
         annotate_eval_pages(merged_candidates)
+        annotate_chunks(merged_candidates, "rrf_score")
     if not merged_candidates:
         logger.warning(f"[Retrieval Agent] Không tìm thấy chunk nào trong Vector Store cho Space {space_id}.")
         return []
@@ -114,6 +120,9 @@ def hybrid_retrieve(
     with eval_span("ranker_lookup", {}):
         active_ranker = get_ranker()
         annotate_eval(available=active_ranker is not None)
+    matches = {item["chunkId"]: match for item in merged_candidates
+               if (match := match_table(query, item)) is not None}
+    ranked = merged_candidates
     if active_ranker and len(merged_candidates) > 1:
         try:
             with eval_span("rerank", {"limit": target_top_k}):
@@ -121,7 +130,8 @@ def hybrid_retrieve(
                 passages = [
                     {
                         "id": item["chunkId"],
-                        "text": item.get("enrichedContent") or item.get("content", ""),
+                        "text": (matches[item["chunkId"]].passage if item["chunkId"] in matches
+                                 else item.get("enrichedContent") or item.get("content", "")),
                         "meta": item
                     }
                     for item in merged_candidates
@@ -129,15 +139,9 @@ def hybrid_retrieve(
                 rerank_request = RerankRequest(query=query, passages=passages)
                 rerank_results = active_ranker.rerank(rerank_request)
 
-                final_chunks = []
-                for hit in rerank_results[:target_top_k]:
-                    meta = hit["meta"]
-                    meta["rerank_score"] = float(hit["score"])
-                    final_chunks.append(meta)
-
-                logger.info(f"[Retrieval Agent] FlashRank Re-ranker hoàn tất. Đã chọn {len(final_chunks)} chunks tinh hoa nhất.")
-                annotate_eval_pages(final_chunks)
-                return final_chunks
+                ranked = [dict(hit["meta"], rerank_score=float(hit["score"])) for hit in rerank_results]
+                annotate_chunks(ranked, "rerank_score")
+                annotate_eval_pages(ranked[:target_top_k])
         except Exception as e:
             annotate_eval(rerank_fallback="rerank_error")
             logger.error(f"[Retrieval Agent] Lỗi trong quá trình FlashRank re-ranking: {e}. Sử dụng kết quả RRF.", exc_info=True)
@@ -145,6 +149,20 @@ def hybrid_retrieve(
     else:
         annotate_eval(rerank_fallback="too_few_candidates" if active_ranker else "ranker_unavailable")
 
-    final_chunks = merged_candidates[:target_top_k]
-    logger.info(f"[Retrieval Agent] Đã chọn Top {len(final_chunks)} chunks theo điểm RRF.")
-    return final_chunks
+    with eval_span("context_selection", {"limit": target_top_k}, kind="RETRIEVER"):
+        selected, protected = select_evidence(query, ranked, matches, target_top_k)
+        kept = {item["chunkId"] for item in selected}
+        decisions = {}
+        for item in ranked:
+            cid = item["chunkId"]
+            if cid in protected:
+                decisions[cid] = "table_match"
+            elif cid in kept:
+                decisions[cid] = "rank"
+            elif cid in matches:
+                decisions[cid] = "lower_table_priority"
+            else:
+                decisions[cid] = "outside_limit"
+        annotate_chunks(ranked, decisions=decisions)
+        annotate_eval_pages(selected)
+        return selected

@@ -13,6 +13,18 @@ def page(number, text, document_id=1):
 
 
 class EvidencePlanTests(unittest.TestCase):
+    def test_overlapping_tasks_share_chunks_without_merging_distinct_tables(self):
+        first = dict(page(8, "Cotton"), chunkId="a")
+        second = dict(page(9, "Polyester"), chunkId="b")
+        search = Mock(side_effect=[[first], [first, second]])
+        result = self.execute([
+            {"action": "search", "query": "định mức"},
+            {"action": "search", "query": "cân đối"},
+        ], [], search=search)
+        self.assertEqual(["a", "b"], [src["chunkId"] for src in result.sources])
+        self.assertIn("cân đối", result.sources[0]["evidenceTask"])
+        self.assertFalse(result.limitations)
+
     def test_search_fallback_ranks_saved_pages_without_an_ai_read(self):
         pages = [
             page(number, "Thiết bị và bộ nhớ. " * 200) for number in range(1, 9)
