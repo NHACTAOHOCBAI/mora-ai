@@ -215,7 +215,7 @@ def _run_step(step, details, capture, span, kind="CHAIN"):
             field_names = {"sourcePages": "source_pages", "retrievedPages": "retrieved_pages"}
             for key, value in details.items():
                 # Local validation details may include excerpts. Never export them to OTLP.
-                if value is not None and key not in {"citationDetails", "tableDetails", "missing_points", "numerical_errors"}:
+                if value is not None and key not in {"citationDetails", "tableDetails", "missing_points", "numerical_errors", "missingInformation"}:
                     name = key if key.startswith(("llm.", "embedding.")) else f"mora.{field_names.get(key, key)}"
                     span.set_attribute(name, json.dumps(value) if key == "chunks" else value)
             span.set_status(StatusCode.ERROR if details["status"] == "error" else StatusCode.OK)

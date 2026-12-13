@@ -4,7 +4,7 @@ import urllib.error
 import urllib.request
 import time
 from typing import List, Literal, Tuple, get_args
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ValidationError, model_validator
 from loguru import logger
 from app.services.openai_service import get_client, generate, AI_ERROR
 
@@ -17,6 +17,7 @@ from app.services.document_context import (
     check_citations,
 )
 from app.services.evidence_plan import MAX_CONTEXT_CHARS, EvidencePlan, EvidenceTask, execute_plan
+from app.services.insufficient_evidence import FALLBACK, InsufficientEvidence, refusal_response
 from app.services.table_validation import prepare_tables, validate_lookup
 from app.schemas.chat import ChatRequest, ChatResponse, Citation, ChatSummarizeRequest, ChatSummarizeResponse
 
@@ -76,6 +77,21 @@ class RAGResponseSchema(BaseModel):
     answer: str
     citations: List[CitationSchema]
     hasSufficientInfo: bool
+    insufficientEvidence: InsufficientEvidence | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_refusal(cls, data):
+        if not isinstance(data, dict):
+            return data
+        if data.get("hasSufficientInfo") is False:
+            try:
+                details = InsufficientEvidence.model_validate(data.get("insufficientEvidence"))
+            except ValidationError:
+                details = None
+            return dict(data, answer="", citations=[], insufficientEvidence=details)
+        return dict(data, insufficientEvidence=None)
+
 
 GeneralReason = Literal["social", "standalone_non_study_task", "explicit_general_knowledge"]
 GENERAL_REASONS = get_args(GeneralReason)
@@ -342,7 +358,17 @@ class MultiAgentOrchestrator:
             "Nhiệm vụ của bạn là trả lời các câu hỏi học thuật từ người dùng dựa trên ngữ cảnh tài liệu được cung cấp phía dưới.\n\n"
             "HÃY TUÂN THỦ CÁC QUY TẮC SAU MỘT CÁCH NGHIÊM NGẶT:\n"
             "1. TÍNH TRUNG THỰC & CHÍNH XÁC: Trả lời trung thực, khách quan và chính xác dựa trên tài liệu. Không bịa đặt hoặc suy diễn vượt quá tài liệu.\n"
-            "2. THIẾU THÔNG TIN: Trả về 'hasSufficientInfo': true nếu tài liệu có ĐỦ thông tin. Nếu tài liệu KHÔNG CÓ đủ thông tin để trả lời trọn vẹn câu hỏi, hãy đặt 'hasSufficientInfo': false và để trống trường 'answer'.\n"
+            "2. THIẾU THÔNG TIN: Nếu có căn cứ hữu ích kể cả một phần, đặt hasSufficientInfo=true, "
+            "insufficientEvidence=null. Nếu không có căn cứ hữu ích, đặt hasSufficientInfo=false, "
+            "answer rỗng, citations rỗng và điền insufficientEvidence. "
+            "Chọn out_of_scope nếu tài liệu đang chọn khác chủ đề, missing_information nếu thiếu dữ kiện, "
+            "ambiguous_evidence nếu bằng chứng chưa rõ, unknown nếu không xác định được. "
+            "missingInformation là một cụm danh từ ngắn chỉ dữ kiện hoặc chủ đề thiếu, chép liên tiếp từ "
+            "câu hỏi hoặc mục tiêu tìm căn cứ. Giữ tên đối tượng cần tra, bỏ lời hỏi và dấu câu. "
+            "Với out_of_scope chỉ chép tên chủ đề từ câu hỏi, bỏ cụm chỉ tài liệu và không diễn đạt lại. "
+            "Không chèn câu trả lời, phỏng đoán hay thông tin bên ngoài. Không thay dữ kiện bằng số liệu, "
+            "ngày tháng có ý nghĩa khác. suggestion chỉ chọn select_document, provide_source hoặc clarify "
+            "khi hữu ích, còn lại để null.\n"
             "3. TRÍCH DẪN NGUỒN (CITATIONS): Mỗi kết luận chính phải có bằng chứng trực tiếp. "
             "Chọn sourceId đúng như S1, S2. Chép một đoạn liên tiếp trong đúng nguồn vào quote. "
             "Không ghép câu, không thêm dấu ba chấm. Để documentName là null. Nếu ghi documentId và pageNumber, "
@@ -508,6 +534,7 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
     # 2. Xử lý theo phân loại
     is_rag_success = False
     insufficient_reason = None
+    refusal_details = None
     qc_status = "not_run"
     filtered_context = []
     scope_notice = None
@@ -580,6 +607,8 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                 has_info = rag_result.get("hasSufficientInfo", True)
                 if not has_info:
                     insufficient_reason = "insufficient_context"
+                    if qc_status == "not_run":
+                        refusal_details = rag_result.get("insufficientEvidence")
                     break
 
                 with eval_span("citation_validation", {"attempt": attempts_count}):
@@ -699,10 +728,16 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
         if qc_status == "failed" and insufficient_reason is None:
             insufficient_reason = "qc_rejected"
         if qc_status != "error":
-            answer = scope_notice or (
-                "Mình chưa tìm được đủ căn cứ trong tài liệu để trả lời câu hỏi này. "
-                "Nếu biết chương hoặc trang liên quan, bạn có thể chỉ rõ để mình tìm lại."
-            )
+            with eval_span("refusal_response", {}):
+                if scope_notice:
+                    answer = scope_notice
+                    annotate_eval(reason=insufficient_reason, responseMode="clarification", fallbackUsed=False)
+                elif insufficient_reason == "insufficient_context" and qc_status == "not_run":
+                    answer, metadata = refusal_response(refusal_details, request.question, filtered_context, history)
+                    annotate_eval(**metadata)
+                else:
+                    answer = FALLBACK
+                    annotate_eval(reason=insufficient_reason, responseMode="fallback", fallbackUsed=True)
             citations = []
 
     t_total = time.perf_counter() - t_start
