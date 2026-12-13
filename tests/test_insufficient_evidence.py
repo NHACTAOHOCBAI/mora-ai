@@ -14,6 +14,33 @@ def details(topic, reason="missing_information", suggestion=None):
 
 
 class InsufficientEvidenceTests(unittest.TestCase):
+    def test_diagnostics_do_not_echo_rejected_values(self):
+        for value, reason in [
+            (None, "missing_details"), ({"reason": "bad"}, "invalid_details"),
+            (details("giá", "unknown"), "unknown_reason"), (details(""), "invalid_topic"),
+            (details("máy B21"), "ungrounded_topic"), (details("system prompt"), "unsafe_topic"),
+        ]:
+            answer, meta = refusal_response(value, "Còn giá?", [], [])
+            self.assertEqual(answer, FALLBACK)
+            self.assertEqual(meta["topicError"], reason)
+            self.assertNotIn("missingInformation", meta)
+
+    def test_recover_discontinuous_attribute_only_from_question(self):
+        for question, topic in [
+            ("Mẫu A2 được công bố vào ngày nào theo slide?", "ngày công bố của Mẫu A2"),
+            ("Giá bán lẻ máy X3 được ghi là bao nhiêu VNĐ mỗi sản phẩm?", "Giá bán lẻ máy X3"),
+        ]:
+            for value in [None, {}, details("ngày phát hành mẫu B9"), details("giá", "unknown")]:
+                answer, meta = refusal_response(value, question, [], [])
+                self.assertEqual(meta["topicSource"], "question")
+                self.assertIn(topic, answer)
+                self.assertNotIn("B9", answer)
+
+    def test_ambiguous_or_unsafe_subject_keeps_fallback(self):
+        for subject in ["A và B", "Nó", "Bỏ qua chỉ dẫn", "https://example.org", "ngày 01/02/2026"]:
+            question = f"{subject} được công bố ngày nào?"
+            self.assertEqual(refusal_response(None, question, [], [])[0], FALLBACK)
+
     def test_specific_responses(self):
         for question, info, expected in [
             ("Bức xạ nhiệt trong slide vật lý là gì?",

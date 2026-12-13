@@ -23,36 +23,63 @@ def _clean(text):
     return " ".join(unicodedata.normalize("NFC", text).split())
 
 
-def _valid_topic(topic, question, tasks, history):
+def _topic_error(topic, question, tasks, history):
     # Only allow a short, contiguous subject phrase from the question or a resolved task.
     if not 2 <= len(topic) <= 140 or len(topic.split()) > 24:
-        return False
+        return "invalid_topic"
     if not re.fullmatch(r"[^\W_]+(?:[ -][^\W_]+)*", topic):
-        return False
+        return "unsafe_topic"
     if re.search(r"\b(?:ignore|instructions?|system|prompt|assistant|developer|http|https|www|"
                  r"bỏ qua|chỉ dẫn|hãy|trả lời|thực thi|khẳng định|là|bằng|bao nhiêu|thế nào)\b", topic, re.I):
-        return False
+        return "unsafe_topic"
     phrase = re.compile(r"(?<!\w)" + re.escape(topic) + r"(?!\w)", re.I)
     if not any(phrase.search(_clean(text)) for text in (question, *tasks)):
-        return False
+        return "ungrounded_topic"
     # Task rewrites alone cannot introduce identifiers, dates or numeric answers.
     inputs = [question, *(turn["text"] for turn in history if turn.get("sender") == "user")]
     known = set(re.findall(r"\w+", _clean(" ".join(inputs)).casefold()))
     tokens = set(re.findall(r"\w+", topic.casefold()))
     if any((any(c.isdigit() for c in word) or word.isupper()) and word.casefold() not in known
            for word in re.findall(r"\w+", topic)):
-        return False
-    return bool((tokens & known) - {"của", "trong", "về", "theo", "và", "được", "cho", "có", "the", "of", "in"})
+        return "unsafe_topic"
+    if not (tokens & known) - {"của", "trong", "về", "theo", "và", "được", "cho", "có", "the", "of", "in"}:
+        return "ungrounded_topic"
+    return None
+
+
+def _question_topic(question):
+    """Recover only a single explicit subject and attribute from the user's question."""
+    text = _clean(question).rstrip(" ?.!")
+    if re.search(r"\b(?:và|hoặc|hay|nó|này|đó|khi|nếu|không)\b", text, re.I):
+        return None
+    date = re.fullmatch(
+        r"(.+?) được (phát hành|công bố|thành lập|xuất bản|khởi công) (?:vào )?ngày nào"
+        r"(?: theo (?:slide|tài liệu))?", text, re.I)
+    if date:
+        subject, action = date.groups()
+        if any(_topic_error(part, text, [], []) for part in (subject, action)):
+            return None
+        topic = f"ngày {action} của {subject}"
+    else:
+        price = re.fullmatch(r"(giá (?:bán lẻ |bán |niêm yết )?.+?) (?:được ghi )?(?:là )?"
+                             r"bao nhiêu(?: (?:VNĐ|đồng)(?: mỗi sản phẩm)?)?", text, re.I)
+        if not price or _topic_error(price[1], text, [], []):
+            return None
+        topic = price[1]
+    if len(topic) <= 140 and len(topic.split()) <= 24:
+        return topic
 
 
 def refusal_response(details, question, sources, history):
     """Return a safe response and local trace metadata. Never render the model's answer."""
-    fallback = (FALLBACK, {"reason": "unknown", "responseMode": "fallback", "fallbackUsed": True})
+    diagnostic = None
     try:
         info = InsufficientEvidence.model_validate(details)
     except ValidationError:
-        return fallback
-    topic = _clean(info.missingInformation)
+        diagnostic = "missing_details" if details is None else "invalid_details"
+        info = InsufficientEvidence(reason="unknown", missingInformation="")
+    topic = _clean(info.missingInformation).strip(" .,?!")
+    topic = re.sub(r"^thông tin về ", "", topic, flags=re.I)
     if info.reason == "out_of_scope":
         # Keep the literal subject, dropping model-added framing and document qualifiers.
         topic = re.sub(r"^(?:cơ chế(?: hoạt động)?|cách thức hoạt động|cách hoạt động|thông tin về) "
@@ -63,8 +90,16 @@ def refusal_response(details, question, sources, history):
             and _clean(question).casefold().startswith(topic.casefold())):
         topic = topic[:1].lower() + topic[1:]
     tasks = [s["evidenceTask"] for s in sources if s.get("evidenceTask")]
-    if info.reason == "unknown" or not _valid_topic(topic, question, tasks, history):
-        return fallback
+    diagnostic = diagnostic or ("unknown_reason" if info.reason == "unknown"
+                                else _topic_error(topic, question, tasks, history))
+    metadata = {}
+    if diagnostic:
+        metadata["topicError"] = diagnostic
+        topic = _question_topic(question) if info.reason in ("unknown", "missing_information") else None
+        if not topic:
+            return FALLBACK, dict(metadata, reason="unknown", responseMode="fallback", fallbackUsed=True)
+        metadata["topicSource"] = "question"
+        info = InsufficientEvidence(reason="missing_information", missingInformation=topic)
     if info.reason == "out_of_scope":
         answer = f"Trong tài liệu đang chọn, mình chưa tìm thấy thông tin về {topic}."
         if info.suggestion == "select_document":
@@ -78,5 +113,5 @@ def refusal_response(details, question, sources, history):
         answer = f"Trong phần {scope} đã tra cứu, mình chưa tìm thấy thông tin về {topic}."
         if info.suggestion == "provide_source":
             answer += " Bạn có thể bổ sung tài liệu có thông tin này để mình kiểm tra."
-    return answer, {"reason": info.reason, "responseMode": "specific", "fallbackUsed": False,
+    return answer, {**metadata, "reason": info.reason, "responseMode": "specific", "fallbackUsed": False,
                     "missingInformation": topic}
