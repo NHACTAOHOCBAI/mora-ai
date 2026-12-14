@@ -179,11 +179,21 @@ def _read_sources(client, model, task, pages, budget):
 def execute_plan(client, model, question, plan, scope, catalog, explicit, search, *, fetch_pages,
                  started_at=None):
     result = EvidenceResult()
+    pending_subject = None
     if plan.clarification_kind == "subject" and plan.clarification and plan.clarification.strip():
-        annotate_eval(reason="subject_clarification")
-        result.notice = plan.clarification.strip()[:400]
-        result.terminal_branch = True
-        return result
+        pending_subject = plan.clarification.strip()[:400]
+        # A calculation or comparison can identify its operands in the selected document.
+        query = _heading_key(question)
+        probe = (scope.mode == "targeted" and scope.first_page is None
+                 and len(catalog) == 1 and len(query.split()) >= 5
+                 and all(t.action == "search" and not t.section for t in plan.tasks)
+                 and re.search(r"\b(so sánh|đối chiếu|khác nhau|phân biệt|tính|compare|calculate|difference)\b", query))
+        if not probe:
+            annotate_eval(reason="subject_clarification")
+            result.notice = pending_subject
+            result.terminal_branch = True
+            return result
+        annotate_eval(subject_probe=True)
     locate_section = scope.mode == "overview" and bool(plan.tasks) and all(task.section for task in plan.tasks)
     targeted = scope.mode == "targeted" or locate_section
     ids, notice = select_document_ids(scope, catalog, explicit, targeted=targeted)
@@ -214,6 +224,7 @@ def execute_plan(client, model, question, plan, scope, catalog, explicit, search
     budget = ReadBudget((started_at if started_at is not None else time.monotonic()) + RETRIEVAL_SECONDS)
     seen = set()
     kept_chunks = {}
+    matched_tables = set()
     hit_read_limit = False
     tasks = plan.tasks or [
         EvidenceTask(action="search" if scope.mode == "targeted" else "read", query=question.strip()[:500]),
@@ -259,6 +270,7 @@ def execute_plan(client, model, question, plan, scope, catalog, explicit, search
                         if matches:
                             sources, limitation = _read_sources(client, model, task, matches[0], budget)
                         else:
+                            annotate_eval(reason="section_heading_not_found")
                             sources = _search_sources(search, task, task_catalog, task_pages)
                             limitation = "Chưa xác định được ranh giới của đề mục. Căn cứ chỉ thuộc các đoạn liên quan."
                     elif ordered_read:
@@ -286,6 +298,8 @@ def execute_plan(client, model, question, plan, scope, catalog, explicit, search
                         if source["documentId"] not in task_catalog or not source["text"].strip():
                             continue
                         key = (source["documentId"], source.get("chunkId"))
+                        if source.get("tableMatch") and source.get("chunkType") == "TABLE" and key[1]:
+                            matched_tables.add(key)
                         previous = kept_chunks.get(key)
                         if previous is not None:
                             # Share a retrieved chunk across subtasks without charging its text twice.
@@ -302,6 +316,7 @@ def execute_plan(client, model, question, plan, scope, catalog, explicit, search
                             break
                         budget.chars -= cost
                         evidence = {**source, "evidenceTask": task.query}
+                        evidence.pop("tableMatch", None)
                         result.sources.append(evidence)
                         if source.get("chunkId"):
                             kept_chunks[key] = evidence
@@ -317,7 +332,7 @@ def execute_plan(client, model, question, plan, scope, catalog, explicit, search
             if deadline_reached:
                 annotate_eval(stop_reason="deadline")
                 break
-            if round_number == 2 or locate_section or not result.sources or not (plan.needs_follow_up or round_missing):
+            if round_number == 2 or locate_section or not result.sources or not (pending_subject or plan.needs_follow_up or round_missing):
                 annotate_eval(stop_reason="round_limit" if round_number == 2 else (
                     "section_lookup" if locate_section else ("no_sources" if not result.sources else "enough_evidence")
                 ))
@@ -333,13 +348,19 @@ def execute_plan(client, model, question, plan, scope, catalog, explicit, search
                 "sources": [{**source, "text": source["text"][:min(480, 12_000 // len(result.sources))]}
                             for source in result.sources],
             }
+            if pending_subject:
+                payload["pendingClarification"] = pending_subject
             try:
                 with eval_span("plan_follow_up", {"round": round_number}):
                     response = generate(
                         client.with_options(timeout=15.0, max_retries=0), model,
                         json.dumps(payload, ensure_ascii=False),
                         "Lập vòng tìm nguồn cuối cùng. Chỉ thêm việc tìm mới cần thiết để trả lời câu hỏi. "
+                        "Nếu có pendingClarification, kiểm tra xem nguồn có xác định được đối tượng cần tính "
+                        "hoặc so sánh không. Nếu còn mơ hồ, trả clarification_kind=subject và câu hỏi làm rõ. "
                         "Dùng nguồn đã tìm để xác định tên các mục, phương pháp hoặc khái niệm cần tìm tiếp. "
+                        "Khi tra chi tiết bảng, giữ tên bảng trong query và đặt section=null "
+                        "trừ khi người dùng yêu cầu giới hạn trong một đề mục cụ thể. "
                         "Trả tasks rỗng nếu đã đủ. Chỉ dùng clarification_kind=subject và clarification nếu nguồn "
                         "cho thấy có nhiều đối tượng hoặc cách hiểu cụ thể làm thay đổi câu trả lời. "
                         "Không hỏi chọn tài liệu, số trang hay dùng kiến thức chung. "
@@ -357,12 +378,22 @@ def execute_plan(client, model, question, plan, scope, catalog, explicit, search
                 result.notice = follow_up.clarification.strip()[:400]
                 result.terminal_branch = True
                 break
+            if follow_up.clarification_kind != "subject":
+                pending_subject = None
             if not follow_up.tasks:
                 annotate_eval(stop_reason="no_follow_up_tasks")
                 break
             tasks = follow_up.tasks
             if follow_up.needs_follow_up:
                 result.limitations.append("Kế hoạch cần thêm căn cứ ngoài hai vòng tìm cho phép.")
+    if pending_subject and not result.notice:
+        # No evidence, timeout or invalid follow-up: never guess the missing subject.
+        result.notice = pending_subject
+        result.terminal_branch = True
+        annotate_eval(reason="subject_clarification")
+    # Order only after budgeting and merging all tasks, before assigning citation IDs.
+    if matched_tables:
+        result.sources.sort(key=lambda src: (src["documentId"], src.get("chunkId")) not in matched_tables)
     if not result.sources and not result.notice and hit_read_limit:
         result.notice = NARROW_SCOPE
     logger.info("RAG plan completed: rounds={}, tasks={}, sources={}, limited={}",

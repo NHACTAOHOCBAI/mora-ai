@@ -179,6 +179,9 @@ class MultiAgentOrchestrator:
             "Mỗi việc gồm action, query mô tả thông tin cần tìm, documents nếu giới hạn vào các tệp đã nêu "
             "và section là tên đề mục cụ thể nếu cần đọc mục. Dùng search cho chi tiết và một truy vấn riêng "
             "cho mỗi vế cần căn cứ. Dùng read để tổng hợp tất cả mục, tóm tắt hoặc đọc một phạm vi theo thứ tự. "
+            "Khi tra một dòng, cột hoặc đối chiếu tên trong nhiều bảng, dùng search, đặt section=null "
+            "và giữ tên bảng, tên dòng, thuộc tính cần tra trong query của từng vế. Tên bảng không tự "
+            "xác định đề mục. Giữ section nếu người dùng giới hạn tra cứu trong một đề mục cụ thể. "
             "Với 'tóm tắt mục trên', lấy tên đề mục từ hội thoại và dùng read với section. "
             "Nếu chưa biết các đối tượng cần đối chiếu, lập việc tìm danh sách trước và đặt needs_follow_up=true. "
             "Với câu hỏi chi tiết có đối tượng rõ, luôn lập việc search trong nguồn được phép dù người dùng "
@@ -187,6 +190,8 @@ class MultiAgentOrchestrator:
             "câu hỏi và hội thoại. Thiếu tên tệp hoặc số trang không phải mơ hồ về đối tượng. "
             "Dùng clarification_kind=scope nếu thiếu phạm vi đọc, để hệ thống kiểm tra nguồn đã chọn. "
             "Khi câu hỏi rõ, dùng clarification=null và clarification_kind=null. Không tự trả lời trong kế hoạch."
+            " Khi câu hỏi nêu vật liệu và số lượng cần tính hoặc chủ đề và tiêu chí so sánh, "
+            "hãy tìm trong tài liệu đã chọn trước khi hỏi lại. Giữ truy vấn ngắn, sát từ khóa gốc."
         )
         prompt = (
             f"--- Lịch sử cuộc trò chuyện ---\n{history_str}\n"
@@ -246,7 +251,7 @@ class MultiAgentOrchestrator:
             {
                 "pageNumber": chunk.get("pageNumber", 1),
                 "text": chunk.get("content") or "",
-                **{key: chunk[key] for key in ("chunkId", "chunkType", "tableContext") if key in chunk},
+                **{key: chunk[key] for key in ("chunkId", "chunkType", "tableContext", "tableMatch") if key in chunk},
                 "documentName": chunk.get("documentName", ""),
                 "documentId": chunk.get("documentId"),
                 "sectionPath": chunk.get("sectionPath", ""),
@@ -425,6 +430,14 @@ class MultiAgentOrchestrator:
                 "và nêu rõ phương tiện bắt buộc để thực hiện, câu trả lời phải nói cả hai, kể cả khi câu hỏi "
                 "chỉ hỏi làm gì. Dẫn cả đoạn yêu cầu phương tiện. Bỏ qua yêu cầu không liên quan."
             )
+        if any(src.get("chunkType") == "TABLE" for src in context):
+            system_instruction += (
+                " Chỉ đối chiếu thuộc tính được hỏi. Nếu chỉ hỏi tên, trích đúng tên ở từng bảng "
+                "và nêu điểm khác nhau, không liệt kê thêm số liệu ngoài câu hỏi. "
+                "Khi cần số liệu, kiểm tra cả tiêu đề cột và ghi chú của dòng. Đơn vị định mức "
+                "có thể khác đơn vị giao nhận. Nếu chưa rõ đơn vị của một cột, nêu rõ giới hạn "
+                "và giữ nguyên ghi chú, không tự gán đơn vị hoặc quy đổi."
+            )
         if tables and len(context_str) + len(table_hint) <= MAX_CONTEXT_CHARS:
             context_str += table_hint
             system_instruction += (
@@ -432,7 +445,7 @@ class MultiAgentOrchestrator:
                 "dùng dòng mã hàng và đơn vị đo ngay đầu cùng nguồn TABLE cho bảng đó. "
                 "Nêu đơn vị cho giá trị và dung sai. Trích riêng dòng mã hoặc đơn vị khi sử dụng. "
                 "Không áp mã hay đơn vị từ trang khác. "
-                "rồi đọc giá trị tại giao điểm. Phân biệt các mã có phần tên trùng nhau. "
+                "Đọc giá trị tại giao điểm. Phân biệt các mã có phần tên trùng nhau. "
                 "Kiểm tra dung sai và đơn vị, không đoán đơn vị. Chỉ trích nguyên văn Markdown gốc."
             )
         system_instruction += (
@@ -448,6 +461,8 @@ class MultiAgentOrchestrator:
                 "Nếu thiếu trích dẫn hoặc tài liệu, bổ sung căn cứ từ đúng tài liệu được yêu cầu. "
                 "Với tableMismatch, đọc lại đúng dòng và cột đã chỉ ra. Chỉ bổ sung missingPoints "
                 "thuộc phạm vi câu hỏi và có căn cứ, "
+                "nếu vẫn thiếu căn cứ cho nội dung chính thì đặt hasSufficientInfo=false, "
+                "không thay bằng một quy trình khác có chung từ khóa. "
                 "kiểm tra lại numericalErrors theo tài liệu. "
                 "Với unsupportedClaims, tìm nguồn hỗ trợ trực tiếp hoặc bỏ ý thiếu căn cứ."
             )
@@ -498,7 +513,9 @@ class MultiAgentOrchestrator:
             "Có thể kết hợp nhiều trích dẫn và phép tính đúng từ số liệu đã dẫn. "
             "Dùng otherContext để phát hiện mâu thuẫn, không dùng để thay thế bằng chứng chưa trích. "
             "Với câu hỏi về vị trí trong hình hoặc bảng, kiểm tra đúng tình huống cụ thể. "
-            "Chấp nhận câu trả lời nêu rõ giới hạn khi thiếu dữ kiện. "
+            "Chỉ chấp nhận giới hạn ở chi tiết phụ khi nội dung chính đã được trả lời. "
+            "Nếu câu trả lời nói không tìm thấy nội dung chính rồi mô tả chủ đề khác có chung từ khóa, "
+            "đặt is_complete=false và ghi rõ phần thiếu trong missing_points kể cả khi trích dẫn đúng. "
             "Đặt is_faithful=false nếu có kết luận bị bịa, mâu thuẫn hoặc thiếu căn cứ đã dẫn. "
             "Trong hallucinations, chỉ rõ phát biểu nào sai hoặc thiếu bằng chứng và lý do. "
             "Chấm score từ 0 đến 1 theo độ chính xác, đầy đủ và mức hỗ trợ từ nguồn. "
@@ -513,6 +530,9 @@ class MultiAgentOrchestrator:
             "ghi rõ vào missing_points. Không yêu cầu chi tiết ngoài phạm vi hoặc không có trong nguồn. "
             "Kiểm tra numerical_consistency bằng cách đọc đúng giao điểm hàng, cột, đơn vị và dung sai "
             "từ nguồn gốc và đối chiếu citedTableRows. Kiểm tra riêng các phép tính và chuyển đổi. "
+            "Đối chiếu đơn vị từng số với tiêu đề cột và ghi chú dòng kể cả khi so sánh nhiều bảng. "
+            "Đánh dấu incorrect nếu tự gán đơn vị định mức cho lượng giao nhận khi ghi chú cho thấy "
+            "đơn vị khác. Không yêu cầu thêm số liệu khi người dùng chỉ hỏi tên. "
             "Chọn correct nếu đúng, incorrect nếu sai, not_applicable khi không có số liệu cần kiểm tra. "
             "Ghi sai lệch vào numerical_errors. Dùng danh sách rỗng nếu không có lỗi."
         )

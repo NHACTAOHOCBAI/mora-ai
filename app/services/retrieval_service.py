@@ -53,6 +53,29 @@ def rrf_merge(
         merged.append(item)
     return merged
 
+def retain_consensus_text(selected, protected, merged, ranked, dense, sparse, limit):
+    """Reserve at most one slot for a top text hit supported by both searches."""
+    if limit < 2 or not merged or not selected or protected:
+        return None
+    leader = merged[0]
+    cid = leader["chunkId"]
+    if leader.get("chunkType") != "TEXT" or any(x["chunkId"] == cid for x in selected):
+        return None
+    for hits in (dense, sparse):
+        if not any(x["chunkId"] == cid for x in hits[:limit]):
+            return None
+    if cid not in (dense[0]["chunkId"], sparse[0]["chunkId"]):
+        return None
+    candidate = next((x for x in ranked if x["chunkId"] == cid), None)
+    if candidate is None:
+        return None
+    # Only replace the last text slot. Leave diagram and table selections intact.
+    if len(selected) < 2 or selected[-1].get("chunkType") != "TEXT":
+        return None
+    selected[-1] = candidate
+    return cid
+
+
 def hybrid_retrieve(
     query: str,
     space_id: int,
@@ -151,12 +174,16 @@ def hybrid_retrieve(
 
     with eval_span("context_selection", {"limit": target_top_k}, kind="RETRIEVER"):
         selected, protected = select_evidence(query, ranked, matches, target_top_k)
+        consensus = retain_consensus_text(selected, protected, merged_candidates, ranked,
+                                          dense_hits, sparse_hits, target_top_k)
         kept = {item["chunkId"] for item in selected}
         decisions = {}
         for item in ranked:
             cid = item["chunkId"]
             if cid in protected:
                 decisions[cid] = "table_match"
+            elif cid == consensus:
+                decisions[cid] = "rrf_consensus"
             elif cid in kept:
                 decisions[cid] = "rank"
             elif cid in matches:
@@ -166,4 +193,7 @@ def hybrid_retrieve(
         annotate_chunks(ranked, decisions=decisions)
         annotate_eval_pages(selected)
         chunks = vector_store.bm25_store.get(space_id, {}).get("chunks", [])
-        return attach_table_context(selected, chunks, space_id)
+        enriched = attach_table_context(selected, chunks, space_id)
+        # Mark a query-specific match on a copy, never on the shared index.
+        return [dict(item, tableMatch=True) if item["chunkId"] in protected else item
+                for item in enriched]

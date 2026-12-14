@@ -119,9 +119,27 @@ class TableEvidenceTests(unittest.TestCase):
                 self.assertEqual(call.call_args.kwargs["space_id"], 14)
                 self.assertEqual(call.call_args.kwargs["document_ids"], [1])
         self.assertEqual([x["chunkId"] for x in hits], ["wanted"])
+        self.assertTrue(hits[0]["tableMatch"])
+        self.assertNotIn("tableMatch", wanted)
         self.assertEqual(hits[0]["content"], wanted["content"])
         self.assertNotIn("Khoen móc", json.dumps(capture, ensure_ascii=False))
         return {step["name"]: step for step in capture["steps"]}
+
+    def test_consensus_reserves_one_text_slot_only(self):
+        ranked = [dict(chunkId=str(i), chunkType="TEXT") for i in range(4)]
+        leader = ranked[-1]
+        def select(sparse, protected=None, last="TEXT"):
+            selected = [ranked[0], dict(ranked[1], chunkType=last)]
+            result = retrieval.retain_consensus_text(selected, protected or set(), [leader],
+                ranked, [leader], sparse, 2)
+            self.assertEqual(selected[0], ranked[0])
+            self.assertEqual(len(selected), 2)
+            self.assertEqual(selected[-1]["chunkId"], "3" if result else "1")
+            return result
+        self.assertEqual(select([ranked[1], leader]), "3")
+        self.assertIsNone(select(ranked))
+        self.assertIsNone(select([leader], {"1"}))
+        self.assertIsNone(select([leader], last="DIAGRAM"))
 
     def test_trace_and_protection_after_reranking(self):
         ranker = Mock()

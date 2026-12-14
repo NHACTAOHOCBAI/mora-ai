@@ -13,6 +13,84 @@ def page(number, text, document_id=1):
 
 
 class EvidencePlanTests(unittest.TestCase):
+    def test_subject_probe_needs_evidence_and_preserves_real_ambiguity(self):
+        question = "Hai phương pháp nén dữ liệu khác nhau thế nào?"
+        plan = evidence_plan.EvidencePlan(tasks=[], clarification_kind="subject",
+                                          clarification="Phương pháp nào?")
+        for hits, reply, notice in (
+            ([], None, "Phương pháp nào?"),
+            ([page(2, "A and B")], '{"tasks":[]}', None),
+            ([page(2, "A B C")], '{"tasks":[],"clarification_kind":"subject","clarification":"Which pair?"}', "Which pair?"),
+            ([page(2, "A")], 'invalid', "Phương pháp nào?"),
+        ):
+            search = Mock(return_value=hits)
+            with self.subTest(reply=reply), patch.object(evidence_plan, "generate", return_value=reply):
+                result = evidence_plan.execute_plan(Mock(), "model", question, plan, DEFAULT_SCOPE,
+                    {1: "file"}, True, search, fetch_pages=Mock(return_value=[]))
+                search.assert_called_once_with(question, [1])
+                self.assertEqual(result.notice, notice)
+
+    def test_calculation_preserves_scoped_task_and_checks_subject(self):
+        plan = evidence_plan.EvidencePlan(tasks=[dict(action="search", query="định mức sơn")],
+            clarification_kind="subject", clarification="Loại nào?")
+        search = Mock(return_value=[page(3, "Sơn trắng")])
+        with patch.object(evidence_plan, "generate", return_value='{"tasks":[]}') as followup:
+            result = evidence_plan.execute_plan(Mock(), "model", "Tính định mức sơn trắng cho 3 phòng",
+                plan, DEFAULT_SCOPE, {1: "file"}, True, search, fetch_pages=Mock())
+        self.assertIsNone(result.notice)
+        search.assert_called_once_with("định mức sơn", [1])
+        self.assertEqual(json.loads(followup.call_args.args[2])["pendingClarification"], "Loại nào?")
+
+    def test_table_lookup_does_not_claim_full_coverage_of_missing_section(self):
+        table = dict(page(9, "Material"), chunkType="TABLE", chunkId="row", tableMatch=True)
+        task = dict(action="search", query="Tên vật tư trong bảng cân đối")
+        result = self.execute([task], [], search=Mock(return_value=[table]))
+        self.assertFalse(result.coverage_limited)
+        with patch.object(evidence_plan, "generate", return_value='{"tasks":[]}'):
+            limited = self.execute([dict(task, section="Phụ lục")], [], search=Mock(return_value=[table]))
+        self.assertTrue(limited.coverage_limited)
+        self.assertTrue(limited.limitations)
+
+    def test_table_name_guidance_without_numeric_mapping(self):
+        with patch.object(chat_service, "get_client"), patch.object(
+            chat_service, "generate", return_value='{"answer":"A","citations":[],"hasSufficientInfo":true}'
+        ) as generate:
+            chat_service.MultiAgentOrchestrator().synthesis_agent(
+                "Đối chiếu tên", [dict(page(8, "A"), chunkType="TABLE"),
+                                dict(page(9, "B"), chunkType="TABLE")], "", [], limitations=[], tables={})
+        instruction = generate.call_args.args[3]
+        self.assertIn("Nếu chỉ hỏi tên", instruction)
+        self.assertIn("đơn vị giao nhận", instruction)
+
+    def test_retrieval_agent_passes_match_to_final_source_order(self):
+        hits = [
+            dict(documentId=1, pageNumber=2, chunkId="img", chunkType="DIAGRAM", content="image"),
+            dict(documentId=1, pageNumber=8, chunkId="row", chunkType="TABLE",
+                 content="Cotton", tableMatch=True),
+        ]
+        with patch.object(chat_service.settings, "retrieval_enabled", True), patch(
+            "app.services.retrieval_service.hybrid_retrieve", return_value=hits
+        ):
+            result = self.execute([{"action": "search", "query": "cotton"}], [],
+                search=lambda q, ids: chat_service.MultiAgentOrchestrator.retrieval_agent(Mock(), q, 14, ids))
+        self.assertEqual([(s["pageNumber"], s["text"]) for s in result.sources],
+                         [(8, "Cotton"), (2, "image")])
+
+    def test_prioritize_matched_tables_after_merging_search_tasks(self):
+        first = dict(page(8, "Cotton"), chunkId="a", chunkType="TABLE")
+        second = dict(page(9, "Polyester"), chunkId="b", chunkType="TABLE", tableMatch=True)
+        unrelated = dict(page(7, "Other table"), chunkId="c", chunkType="TABLE")
+        image = dict(page(10, "Diagram"), chunkId="d", chunkType="DIAGRAM")
+        search = Mock(side_effect=[[image, unrelated, first], [dict(first, tableMatch=True), second]])
+        result = self.execute([
+            {"action": "search", "query": "cotton"},
+            {"action": "search", "query": "polyester"},
+        ], [], search=search)
+        self.assertEqual([s["chunkId"] for s in result.sources], ["a", "b", "d", "c"])
+        self.assertEqual(result.sources[0]["evidenceTask"], "cotton\npolyester")
+        self.assertTrue(all("tableMatch" not in s for s in result.sources))
+        self.assertNotIn("tableMatch", first)
+
     def test_overlapping_tasks_share_chunks_without_merging_distinct_tables(self):
         first = dict(page(8, "Cotton"), chunkId="a")
         second = dict(page(9, "Polyester"), chunkId="b")
