@@ -117,6 +117,7 @@ class VectorStoreManager:
                     "page_number": chunk.pageNumber,
                     "section_path": chunk.sectionPath,
                     "chunk_type": chunk.chunkType,
+                        "diagram_layout": chunk.diagramLayout,
                     "content": chunk.content,
                     "enriched_content": chunk.enrichedContent,
                     "token_count": chunk.tokenCount
@@ -246,6 +247,7 @@ class VectorStoreManager:
                         chunkId=p["chunk_id"], documentId=p["document_id"], spaceId=space_id,
                         documentName=p.get("document_name"), pageNumber=p["page_number"],
                         sectionPath=p.get("section_path", ""), chunkType=p.get("chunk_type", "TEXT"),
+                        diagramLayout=p.get("diagram_layout", ""),
                         content=p.get("content", ""), enrichedContent=p.get("enriched_content", ""),
                         tokenCount=p.get("token_count", 0)
                     ))

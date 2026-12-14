@@ -19,6 +19,7 @@ from app.services.document_context import (
 from app.services.evidence_plan import MAX_CONTEXT_CHARS, EvidencePlan, EvidenceTask, execute_plan
 from app.services.insufficient_evidence import FALLBACK, InsufficientEvidence, refusal_response
 from app.services.table_validation import prepare_tables, validate_lookup
+from app.services.diagram_evidence import FIGURE, diagram_sources, direct_ids
 from app.schemas.chat import ChatRequest, ChatResponse, Citation, ChatSummarizeRequest, ChatSummarizeResponse
 
 
@@ -245,7 +246,7 @@ class MultiAgentOrchestrator:
             {
                 "pageNumber": chunk.get("pageNumber", 1),
                 "text": chunk.get("content") or "",
-                **{key: chunk[key] for key in ("chunkId", "chunkType") if key in chunk},
+                **{key: chunk[key] for key in ("chunkId", "chunkType", "tableContext") if key in chunk},
                 "documentName": chunk.get("documentName", ""),
                 "documentId": chunk.get("documentId"),
                 "sectionPath": chunk.get("sectionPath", ""),
@@ -351,6 +352,8 @@ class MultiAgentOrchestrator:
             doc_name = item.get("documentName", f"Tài liệu #{item.get('documentId')}")
             if item.get("evidenceTask"):
                 context_str += f"Mục tiêu tìm căn cứ: {item['evidenceTask']}\n"
+            if item.get("diagramPosition"):
+                context_str += f"Vị trí của S{i} theo tọa độ PDF: {item['diagramPosition']}\n"
             context_str += f"[S{i}] {item.get('chunkType') or 'TEXT'} — Tài liệu: {doc_name} (ID: {item.get('documentId')}) - Trang {item.get('pageNumber')}\nNội dung:\n{item.get('text')}\n---\n"
         history_str = "\n".join([f"{h.get('sender')}: {h.get('text')}" for h in history[-12:]])
         system_instruction = (
@@ -395,6 +398,23 @@ class MultiAgentOrchestrator:
             "Chỉ trả lời các vế người dùng hỏi và cơ chế thiết yếu cho chúng. "
             "Bỏ qua tình huống phụ do mục tiêu tìm tự bổ sung."
         )
+        direct = direct_ids(context)
+        if direct:
+            if any(s.get("diagramPosition") for s in context):
+                system_instruction += (
+                    " Vị trí theo tọa độ PDF là căn cứ xác định nhánh. Chỉ dùng nhánh được hỏi, "
+                    "không coi phản hồi khác ở nhánh khác là mâu thuẫn. Không chép nhãn vị trí vào quote. "
+                    "Khi hỏi hình thể hiện gì, mở đầu bằng vị trí và đọc đúng nhãn hiển thị tại đó. "
+                    "Không sửa nhãn theo lý thuyết chung hoặc suy ra tên giao thức riêng của nhánh."
+                )
+            system_instruction += (
+                " Các đoạn chữ trên trang hình liên quan: " + ", ".join(direct) + ". "
+                "Đối chiếu sự kiện và phản hồi ngay sau nó giữa các nhánh với nguyên lý trong nguồn. "
+                "Thứ tự đoạn không xác định vị trí trái phải. Trích nguyên văn chuỗi sự kiện và phản hồi "
+                "từ đoạn phù hợp trên trang hình, có thể dẫn thêm nguyên lý. Nếu chỉ hỏi một nhánh "
+                "nhưng không xác định được nhánh đó, đặt hasSufficientInfo=false và "
+                "insufficientEvidence.reason=ambiguous_evidence. Không trả danh sách khả năng thay cho đáp án."
+            )
         requirements = _explicit_requirements(question, context)
         hint = "\nĐiều kiện do tài liệu nêu: " + json.dumps(requirements, ensure_ascii=False)
         table_hint = "\nÁnh xạ cột theo dòng (chỉ để đối chiếu): " + json.dumps(tables, ensure_ascii=False)
@@ -409,6 +429,9 @@ class MultiAgentOrchestrator:
             context_str += table_hint
             system_instruction += (
                 " Khi tra bảng, xác định dòng, tên cột chính xác theo câu hỏi và mục tiêu tìm căn cứ, "
+                "dùng dòng mã hàng và đơn vị đo ngay đầu cùng nguồn TABLE cho bảng đó. "
+                "Nêu đơn vị cho giá trị và dung sai. Trích riêng dòng mã hoặc đơn vị khi sử dụng. "
+                "Không áp mã hay đơn vị từ trang khác. "
                 "rồi đọc giá trị tại giao điểm. Phân biệt các mã có phần tên trùng nhau. "
                 "Kiểm tra dung sai và đơn vị, không đoán đơn vị. Chỉ trích nguyên văn Markdown gốc."
             )
@@ -457,7 +480,9 @@ class MultiAgentOrchestrator:
         logger.info(f"[Evaluator Agent] Performing QC using model '{self.evaluator_model}'.")
         cited_ids = {citation["sourceId"] for citation in citations}
         sources = [{"sourceId": f"S{i}", "documentId": src["documentId"], "pageNumber": src["pageNumber"],
-                    "text": src["text"]} for i, src in enumerate(context, 1)]
+                    "text": src["text"], **({"diagramPosition": src["diagramPosition"]}
+                                           if src.get("diagramPosition") else {})}
+                   for i, src in enumerate(context, 1)]
         prompt = json.dumps({
             "question": question, "answer": answer, "citations": citations,
             # Planner queries may expand the question. Resolve follow-ups from the conversation itself.
@@ -491,6 +516,18 @@ class MultiAgentOrchestrator:
             "Chọn correct nếu đúng, incorrect nếu sai, not_applicable khi không có số liệu cần kiểm tra. "
             "Ghi sai lệch vào numerical_errors. Dùng danh sách rỗng nếu không có lỗi."
         )
+        if direct_ids(context):
+            system_instruction += (
+                " diagramPosition nếu có là vị trí xác minh từ tọa độ PDF của đoạn nguồn, "
+                "không cần vị trí lặp lại trong quote. Phân biệt các nhánh khác vị trí. "
+                "Nếu hỏi hình thể hiện gì ở vị trí cụ thể, chấm theo nhãn hiển thị ở đúng vị trí. "
+                "Không dùng nguyên lý tổng quát hoặc nhánh khác để bác nhãn được trích đúng. "
+                "Không yêu cầu chứng minh tên giao thức của từng nhánh khi chỉ hỏi nhãn trong hình. "
+                " Với câu hỏi về hình, kiểm tra đoạn trích thể hiện đúng sự kiện và phản hồi kế tiếp "
+                "trong cùng nhánh. Không suy ra vị trí từ thứ tự nguồn. Nếu chỉ dẫn nguyên lý hoặc "
+                "nhầm nhánh, ghi rõ lỗi vào hallucinations và đặt is_faithful=false. Nếu chỉ hỏi "
+                "một phản hồi nhưng câu trả lời chỉ liệt kê các khả năng, đặt is_complete=false."
+            )
         try:
             client = self.client.with_options(timeout=45.0, max_retries=0)
             response = generate(client, self.evaluator_model, prompt, system_instruction, EvaluationSchema, operation="rag_evaluation")
@@ -587,6 +624,12 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                           ("found" if planned_evidence.sources else "empty"))
         scope_notice = planned_evidence.notice
         filtered_context = [] if scope_notice else planned_evidence.sources
+        if space_id and filtered_context and FIGURE.search(request.question):
+            from app.services.vector_service import vector_store
+            filtered_context = diagram_sources(
+                request.question, filtered_context, vector_store.bm25_store.get(space_id, {}).get("chunks", []),
+                space_id, MAX_CONTEXT_CHARS,
+            )
         t_retrieval = time.perf_counter() - t_retrieval_start
         if chat_log:
             chat_log.emit("context", source="evidence_plan", context_count=len(filtered_context), unit="sources",
@@ -642,6 +685,9 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                         errors.update(issue["reason"] for issue in issues)
                     if missing and not planned_evidence.limitations:
                         errors.add("missing_required_document")
+                    direct = direct_ids(filtered_context)
+                    if direct and not set(direct).intersection(c["sourceId"] for c in citations):
+                        errors.add("missing_diagram_evidence")
                     valid = not errors
                     chunk_ids = {f"S{i}": src.get("chunkId") for i, src in enumerate(filtered_context, 1)}
                     annotate_eval_pages(citations, "citation_pages")
@@ -657,6 +703,8 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                 if not valid:
                     qc_status = "failed"
                     validation_reason = _retry_feedback(answer, errors, issues, missing, citations=citations)
+                    if "missing_diagram_evidence" in errors:
+                        validation_reason["requiredDiagramSources"] = direct
                     if attempt == 0:
                         if chat_log:
                             chat_log.emit("retry", outcome="scheduled", reason="invalid_citations")

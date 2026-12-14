@@ -40,6 +40,65 @@ def parse_table(text):
     return lines
 
 
+def attach_table_context(selected, chunks, space_id):
+    """Use adjacent indexed facts only on pages with a single unambiguous data table."""
+    pages = {(t["documentId"], t["pageNumber"]): [] for t in selected
+             if t.get("chunkType") == "TABLE" and t.get("pageNumber")}
+    if not pages:
+        return selected
+    for chunk in chunks:
+        key = chunk.documentId, chunk.pageNumber
+        if key in pages and chunk.spaceId == space_id and chunk.chunkType in {"TEXT", "TABLE"}:
+            pages[key].append(chunk)
+    result = []
+    for item in selected:
+        page = pages.get((item["documentId"], item.get("pageNumber")), [])
+        if item.get("chunkType") == "TABLE" and page:
+            context = _page_context(item, page)
+            if context:
+                item = dict(item, tableContext=context, content=context["prefix"] + item["content"])
+        result.append(item)
+    return result
+
+
+def _page_context(item, page):
+    tables = [c for c in page if c.chunkType == "TABLE" and parse_table(c.content)]
+    if len(tables) != 1:
+        return None
+    table = tables[0]
+    if table.chunkId != item["chunkId"] or table.content != item["content"]:
+        return None
+    # Scroll order is arbitrary. Only trust sequence numbers produced by the chunker.
+    ordered = {}
+    for c in page:
+        match = re.fullmatch(rf"doc_{c.documentId}_p{c.pageNumber}_(?:chk|tbl)_(\d+)", c.chunkId)
+        if not match or int(match[1]) in ordered:
+            return None
+        ordered[int(match[1])] = c
+    index = int(table.chunkId.rsplit("_", 1)[1])
+    facts = {}
+    origins = []
+    codes, units = set(), set()
+    for number, chunk in ordered.items():
+        for cell in re.split(r"\r?\n|\||<br\s*/?>", chunk.content, flags=re.I):
+            line = cell.strip()
+            if re.match(r"mã (?:hàng|sản phẩm)\s*:", line, re.I):
+                codes.add(line)
+                if number == index - 1 and re.fullmatch(r"mã (?:hàng|sản phẩm)\s*:\s*[\w.-]{1,48}", line, re.I):
+                    facts["code"] = line
+                    origins.append(chunk.chunkId)
+            if re.match(r"đơn vị(?: đo)?\s*:", line, re.I):
+                units.add(line)
+                unit = re.fullmatch(r"đơn vị(?: đo)?\s*:\s*([a-zA-Zµ²³%]{1,8})", line, re.I)
+                if unit and abs(number - index) == 1 and chunk.sectionPath == table.sectionPath:
+                    facts.update(unit=unit[1], unitLine=line)
+                    origins.append(chunk.chunkId)
+    if not facts or len(codes) > 1 or len(units) > 1:
+        return None
+    prefix = "".join(facts[k] + "\n" for k in ("code", "unitLine") if k in facts)
+    return {"prefix": prefix, "unit": facts.get("unit"), "chunkIds": sorted(set(origins))}
+
+
 def match_table(query, item):
     if item.get("chunkType") != "TABLE":
         return None

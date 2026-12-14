@@ -8,6 +8,7 @@ import pypdfium2
 from loguru import logger
 from app.core.config import settings
 from app.services.openai_service import RetryableGenerationError, get_client, generate
+from app.services.diagram_layout import layout_notes, page_layout
 
 
 MAX_IMAGE_EDGE = 2400
@@ -19,6 +20,8 @@ IMAGE_INSTRUCTIONS = (
     "Giữ bảng bằng Markdown và công thức bằng LaTeX nếu đọc được. "
     "Đặt mô tả sơ đồ, biểu đồ và hình ảnh dưới dòng nhãn riêng [MÔ TẢ SƠ ĐỒ / HÌNH ẢNH], "
     "tách khỏi phần chép chữ. Chỉ mô tả chi tiết và quan hệ nhìn thấy được. "
+    "Khi có nhiều hình, giữ nhãn (a), (b) và vị trí trái, phải, trên, dưới nếu nhìn rõ. "
+    "Chép từng sự kiện và phản hồi liên tiếp trên các dòng riêng trong cùng nhánh. "
     "Bỏ qua logo, màu nền và đường viền trang trí. Bỏ cả mục mô tả nếu trang chỉ có chữ hoặc họa tiết trang trí. "
     "Chỉ đánh dấu [Không đọc rõ] ngay tại phần có nội dung nhưng không đọc được. "
     "Trang thực sự trắng trả [Trang trắng]. "
@@ -88,6 +91,15 @@ def parse_pdf_images(pdf_bytes, deadline):
                     raise TimeoutError("PDF parsing deadline exceeded")
                 png = _render_png(document, page_index)
                 text = _read_page_image(client, model, png, deadline)
+                if "[MÔ TẢ SƠ ĐỒ / HÌNH ẢNH]" in text:
+                    try:
+                        with _PDFIUM_LOCK, closing(document[page_index]) as page:
+                            notes = layout_notes(page_layout(page))
+                        if notes:
+                            text = text.replace("[MÔ TẢ SƠ ĐỒ / HÌNH ẢNH]",
+                                                "[MÔ TẢ SƠ ĐỒ / HÌNH ẢNH]\n" + notes, 1)
+                    except (ValueError, IndexError, pypdfium2.PdfiumError):
+                        logger.warning("No reliable text positions on page {}", page_num)
                 pages.append({"pageNumber": page_num, "text": text})
                 del png
             except Exception as error:

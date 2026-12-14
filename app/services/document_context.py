@@ -135,7 +135,14 @@ def _contains_fragment(text, fragment):
 
 
 def _match_quote(quote, source):
-    text = _normalize(source["text"])
+    raw = source["text"]
+    prefix = source.get("tableContext", {}).get("prefix")
+    if prefix and raw.startswith(prefix):
+        # Neighbouring facts are separate excerpts, not contiguous lines in the original.
+        if any(_contains_fragment(_normalize(line), quote) for line in prefix.splitlines()):
+            return quote
+        raw = raw[len(prefix):]
+    text = _normalize(raw)
     # A saved page can contain both ordinary text and a generated diagram description.
     before, marker, description = text.partition(DIAGRAM_LABEL)
     if source.get("chunkType") == "DIAGRAM" and not marker:

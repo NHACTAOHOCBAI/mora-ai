@@ -2,6 +2,7 @@ from pydantic import BaseModel
 from typing import Optional
 
 class SemanticChunk(BaseModel):
+    diagramLayout: str = ""
     chunkId: str
     documentId: int
     spaceId: int

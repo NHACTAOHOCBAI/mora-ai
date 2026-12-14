@@ -60,7 +60,9 @@ def prepare_tables(question, sources, budget):
         if src.get("chunkType") != "TABLE":
             continue
         query = _norm(question + " " + (src.get("evidenceTask") or ""))
-        rows = _related_rows(src["text"], query)
+        context = src.get("tableContext", {})
+        text = src["text"].removeprefix(context.get("prefix", ""))
+        rows = _related_rows(text, query)
         if not rows:
             continue
         sid = f"S{i}"
@@ -68,6 +70,8 @@ def prepare_tables(question, sources, budget):
         words = set(re.findall(r"\w+", query))
         covered = [row for row in rows if set(re.findall(r"\w+", _norm(row["rowLabel"]))) <= words]
         data = {"sourceId": sid, "rows": rows[:3], "uniqueLabel": len(covered) == 1}
+        if context.get("unit"):
+            data["unit"] = _norm(context["unit"])
         cost = len(json.dumps(data, ensure_ascii=False)) + 32
         if cost <= remaining:
             tables[sid] = data
@@ -139,13 +143,20 @@ def validate_lookup(question, answer, sources, tables, citations):
     actual = primary[0]
     detail = {"sourceId": sid, "row": row["rowLabel"], "column": column,
               "expectedValue": values[column], "actualValue": actual["number"]}
-    unit = expected[2] or next((_norm(v) for h, v in values.items() if _norm(h) in _UNIT), None)
-    if unit and actual["unit"] and unit != actual["unit"]:
-        if _mentions(_norm(question), actual["unit"]):
+    row_unit = next((_norm(v) for h, v in values.items() if _norm(h) in _UNIT), None)
+    unit = expected[2] or row_unit or tables[sid].get("unit")
+    tolerance = next((v for h, v in values.items() if _norm(h) in _TOL), None)
+    claims = [actual]
+    if tolerance and re.fullmatch(_NUMBER, tolerance.removeprefix("±").strip()):
+        claims.extend(tolerances)
+    for claim in claims:
+        if not unit or not claim["unit"] or unit == claim["unit"]:
+            continue
+        if _mentions(_norm(question), claim["unit"]):
             return "skipped", "possible_unit_conversion", {}
         if not re.fullmatch(_UNITS, unit):
             return "skipped", "ambiguous_unit", {}
-        return "rejected", "table_unit_mismatch", dict(detail, expectedUnit=unit, actualUnit=actual["unit"])
+        return "rejected", "table_unit_mismatch", dict(detail, expectedUnit=unit, actualUnit=claim["unit"])
     # A unit such as "m" may also be the name of a size column.
     label_text = text[:actual.start()] + " " + text[actual.end():]
     named = [h for h in values if _norm(h) not in _TOL | _UNIT and _mentions(label_text, h)]
@@ -155,7 +166,6 @@ def validate_lookup(question, answer, sources, tables, citations):
         return "rejected", "table_column_mismatch", dict(detail, actualColumn=named[0])
     if _decimal(expected[1]) != _decimal(actual["number"]):
         return "rejected", "table_value_mismatch", detail
-    tolerance = next((v for h, v in values.items() if _norm(h) in _TOL), None)
     if tolerance and tolerances:
         raw = tolerance.removeprefix("±").strip()
         number = tolerances[0]["number"]

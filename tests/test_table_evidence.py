@@ -5,7 +5,10 @@ from unittest.mock import Mock, patch
 
 from app.core.eval_trace import _capture, eval_span
 from app.services import retrieval_service as retrieval
-from app.services.table_evidence import match_table, select_evidence
+from app.schemas.chunk import SemanticChunk
+from app.services.document_context import check_citations
+from app.services.table_evidence import attach_table_context, match_table, select_evidence
+from app.services.table_validation import prepare_tables, validate_lookup
 
 
 def table(cid, title="Định mức", page=2, row="Khoen móc"):
@@ -15,6 +18,51 @@ def table(cid, title="Định mức", page=2, row="Khoen móc"):
 
 
 class TableEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.hit = table("doc_1_p2_tbl_8", "Kích thước")
+        self.hit["content"] = "| Tên | L | XL | Dung sai |\n|---|---|---|---|\n| Dài áo | 24 | 26 | ±1 |"
+        self.data = SemanticChunk(**self.hit, spaceId=14, tokenCount=30)
+        self.header = self.data.model_copy(update={
+            "chunkId": "doc_1_p2_tbl_7", "content": "| Công ty: X | Mã hàng: A12<br>Loại: áo |",
+        })
+        self.unit = self.data.model_copy(update={
+            "chunkId": "doc_1_p2_chk_9", "chunkType": "TEXT", "content": "Đơn vị đo: cm",
+        })
+
+    def test_same_page_context_survives_numeric_validation(self):
+        hit, = attach_table_context([self.hit], [self.unit, self.data, self.header], 14)
+        self.assertEqual(hit["content"], "Mã hàng: A12\nĐơn vị đo: cm\n" + self.hit["content"])
+        self.assertEqual(self.data.content, self.hit["content"])
+        self.assertEqual(set(hit["tableContext"]["chunkIds"]), {self.unit.chunkId, self.header.chunkId})
+        sources = [dict(hit, text=hit["content"])]
+        quotes = ["Mã hàng: A12", "Đơn vị đo: cm", "Mã hàng: A12 Đơn vị đo: cm",
+                  "Đơn vị đo: cm | Tên |", "Mã hàng: A13"]
+        verified, rejected = check_citations([dict(sourceId="S1", quote=q) for q in quotes], sources)
+        self.assertEqual([c["quote"] for c in verified], quotes[:2])
+        self.assertEqual(len(rejected), 3)
+        question = "Dài áo cỡ XL và dung sai?"
+        tables = prepare_tables(question, sources, 12000)
+        for answer, reason in [("26 cm ±1 cm", "verified_value"), ("24 cm", "table_value_mismatch"),
+                               ("26 cm ±1 mm", "table_unit_mismatch"),
+                               ("26 mm", "table_unit_mismatch"), ("26 cm ±2 cm", "table_tolerance_mismatch")]:
+            result = validate_lookup(question, answer, sources, tables, [{"sourceId": "S1"}])
+            self.assertEqual(result[1], reason)
+
+    def test_table_metadata_cannot_cross_scope_or_non_adjacent_sources(self):
+        for update in ({"spaceId": 15}, {"documentId": 2}, {"pageNumber": 3}, {"chunkType": "DIAGRAM"},
+                       {"chunkId": "doc_1_p2_chk_2"}, {"sectionPath": "Other"}):
+            page = [self.data, self.unit.model_copy(update=update)]
+            self.assertEqual(attach_table_context([self.hit], page, 14), [self.hit])
+
+    def test_conflicting_metadata_multiple_tables_and_stale_cache(self):
+        for extra in [self.data.model_copy(update={"chunkId": "doc_1_p2_tbl_10"}),
+                      self.unit.model_copy(update={"chunkId": "doc_1_p2_chk_10", "content": "Mã hàng: B34"}),
+                      self.unit.model_copy(update={"chunkId": "doc_1_p2_chk_10", "content": "Đơn vị đo: m"})]:
+            page = [self.data, self.header, self.unit, extra]
+            self.assertEqual(attach_table_context([self.hit], page, 14), [self.hit])
+        changed = dict(self.hit, content=self.hit["content"].replace("26", "30"))
+        self.assertEqual(attach_table_context([changed], [self.data, self.unit], 14), [changed])
+
     def test_long_table_original_preserved(self):
         t = table("a")
         t["content"] = ("| Tên | L | XL | Dung sai |\n|---|---|---|---|\n"

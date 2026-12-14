@@ -5,7 +5,7 @@ from app.services.openai_service import embed
 from app.core.config import settings
 from app.core.eval_trace import annotate_chunks, annotate_eval, annotate_eval_pages, eval_span
 from app.services.vector_service import vector_store
-from app.services.table_evidence import match_table, select_evidence
+from app.services.table_evidence import attach_table_context, match_table, select_evidence
 
 _ranker = None
 
@@ -165,4 +165,5 @@ def hybrid_retrieve(
                 decisions[cid] = "outside_limit"
         annotate_chunks(ranked, decisions=decisions)
         annotate_eval_pages(selected)
-        return selected
+        chunks = vector_store.bm25_store.get(space_id, {}).get("chunks", [])
+        return attach_table_context(selected, chunks, space_id)

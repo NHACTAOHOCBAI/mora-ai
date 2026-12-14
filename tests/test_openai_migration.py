@@ -498,6 +498,12 @@ class OpenAiMigrationTests(unittest.TestCase):
                 openai_service.embed(sdk, ["hello"])
 
     def test_reindex_is_idempotent_and_does_not_touch_old_collection(self):
+        # The singleton may already have been imported by another test before the module-level patch.
+        with patch.object(vector_store, "client", memory), patch.object(vector_store, "bm25_store", {}):
+            vector_store._ensure_collection()
+            self._check_reindex_in_memory()
+
+    def _check_reindex_in_memory(self):
         old = "mora_chunks"
         if not memory.collection_exists(old):
             memory.create_collection(old, vectors_config=VectorParams(size=3072, distance=Distance.COSINE))
