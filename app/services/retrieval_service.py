@@ -6,6 +6,7 @@ from app.core.config import settings
 from app.core.eval_trace import annotate_chunks, annotate_eval, annotate_eval_pages, eval_span
 from app.services.vector_service import vector_store
 from app.services.table_evidence import attach_table_context, match_table, select_evidence
+from app.services.diagram_evidence import FIGURE
 
 _ranker = None
 
@@ -74,6 +75,22 @@ def retain_consensus_text(selected, protected, merged, ranked, dense, sparse, li
         return None
     selected[-1] = candidate
     return cid
+
+
+def retain_text_in_diagram_heavy_context(selected, protected, merged, dense, sparse, limit):
+    """Keep two corroborated text hits when reranking returns mostly diagrams."""
+    if protected or len(selected) < 5 or sum(x.get("chunkType") == "DIAGRAM" for x in selected) < 4:
+        return set()
+    shared = {x["chunkId"] for x in dense[:limit]} & {x["chunkId"] for x in sparse[:limit]}
+    kept = {x["chunkId"] for x in selected}
+    candidates = [x for x in merged[:2] if x.get("chunkType") == "TEXT"
+                  and x["chunkId"] in shared and x["chunkId"] not in kept]
+    slots = [i for i in range(len(selected) - 1, 0, -1) if selected[i].get("chunkType") == "DIAGRAM"]
+    retained = set()
+    for index, candidate in zip(slots, candidates):
+        selected[index] = candidate
+        retained.add(candidate["chunkId"])
+    return retained
 
 
 def hybrid_retrieve(
@@ -176,6 +193,10 @@ def hybrid_retrieve(
         selected, protected = select_evidence(query, ranked, matches, target_top_k)
         consensus = retain_consensus_text(selected, protected, merged_candidates, ranked,
                                           dense_hits, sparse_hits, target_top_k)
+        retained_text = set()
+        if not FIGURE.search(query):
+            retained_text = retain_text_in_diagram_heavy_context(
+                selected, protected, merged_candidates, dense_hits, sparse_hits, target_top_k)
         kept = {item["chunkId"] for item in selected}
         decisions = {}
         for item in ranked:
@@ -184,6 +205,8 @@ def hybrid_retrieve(
                 decisions[cid] = "table_match"
             elif cid == consensus:
                 decisions[cid] = "rrf_consensus"
+            elif cid in retained_text:
+                decisions[cid] = "rrf_text_coverage"
             elif cid in kept:
                 decisions[cid] = "rank"
             elif cid in matches:

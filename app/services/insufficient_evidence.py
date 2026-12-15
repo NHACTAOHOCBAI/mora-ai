@@ -50,6 +50,11 @@ def _topic_error(topic, question, tasks, history):
 def _question_topic(question):
     """Recover only a single explicit subject and attribute from the user's question."""
     text = _clean(question).rstrip(" ?.!")
+    delay = re.fullmatch(
+        r"độ trễ(?: chính xác)? từ khi [^?]+ đến khi [^?]+ là bao nhiêu "
+        r"(microgiây|mili giây|nano giây|ms)(?: theo (?:slide|tài liệu))?", text, re.I)
+    if delay:
+        return f"độ trễ tính theo {delay[1]}"
     if re.search(r"\b(?:và|hoặc|hay|nó|này|đó|khi|nếu|không)\b", text, re.I):
         return None
     date = re.fullmatch(
@@ -61,6 +66,23 @@ def _question_topic(question):
             return None
         topic = f"ngày {action} của {subject}"
     else:
+        measurement = re.fullmatch(
+            r"((?:độ trễ|(?:thời lượng|thời gian) (?:chờ|timeout)|(?:dài|chiều dài|ngang) [^?]+?)"
+            r"(?: [^?]+?)?) (?:là )?bao nhiêu(?: (microgiây|mili giây|nano giây|ms|cm))?"
+            r"(?: (?:theo|trong) (?:slide|tài liệu|bảng))?", text, re.I)
+        phrase = re.sub(r" là$", "", measurement[1], flags=re.I) if measurement else ""
+        if measurement and not _topic_error(phrase, text, [], []):
+            return phrase[:1].lower() + phrase[1:] + (
+                f" tính theo {measurement[2]}" if measurement[2] else "")
+        timer = re.search(r"\bbộ định thời ([\w.]+) hết hạn sau bao nhiêu (microgiây|mili giây|nano giây|ms)\b",
+                          text, re.I)
+        if timer and re.fullmatch(r"[\w]+(?:\.[\w]+)*", timer[1]):
+            return f"thời lượng bộ định thời {timer[1]} tính theo {timer[2]}"
+        attribute = re.search(
+            r"\b((?:giá trị |thời gian )?timeout|(?:số|mã) sê-ri|tỷ giá|số bit|số đo|"
+            r"ngang eo|độ trễ|dài áo yếm trước|(?:cơ chế )?ACK tích lũy)\b", text, re.I)
+        if attribute and not _topic_error(attribute[1], text, [], []):
+            return attribute[1].casefold().replace("ack ", "ACK ")
         price = re.fullmatch(r"(giá (?:bán lẻ |bán |niêm yết )?.+?) (?:được ghi )?(?:là )?"
                              r"bao nhiêu(?: (?:VNĐ|đồng)(?: mỗi sản phẩm)?)?", text, re.I)
         if not price or _topic_error(price[1], text, [], []):

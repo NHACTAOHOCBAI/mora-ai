@@ -14,6 +14,28 @@ def details(topic, reason="missing_information", suggestion=None):
 
 
 class InsufficientEvidenceTests(unittest.TestCase):
+    def test_preserve_missing_measurement_constraints(self):
+        for question, expected in [
+            ("Tài liệu quy định bộ định thời rdt3.0 hết hạn sau bao nhiêu microgiây?", "thời lượng bộ định thời rdt3.0 tính theo microgiây"),
+            ("Dài áo yếm trước cỡ 5XL của PEACH1602 là bao nhiêu theo bảng?", "dài áo yếm trước cỡ 5XL của PEACH1602"),
+            ("Độ trễ chính xác từ khi hoàn tất I/O đến khi CPU nhận tín hiệu là bao nhiêu nano giây theo slide?", "độ trễ tính theo nano giây"),
+            ("Chiều dài trục cỡ M2 là bao nhiêu cm theo bảng?", "chiều dài trục cỡ M2 tính theo cm"),
+        ]:
+            with self.subTest(question=question):
+                self.assertIn(expected, refusal_response(None, question, [], [])[0])
+
+    def test_missing_attribute_can_be_named_after_failed_synthesis(self):
+        for question, topic in [
+            ("Bộ điều khiển A7 cấu hình timeout bao nhiêu?", "timeout"),
+            ("Số sê-ri của cảm biến Z2 là gì?", "số sê-ri"),
+            ("Tỷ giá áp dụng cho lô hàng Q5 là bao nhiêu?", "tỷ giá"),
+        ]:
+            with self.subTest(question=question):
+                answer, metadata = refusal_response(None, question, [], [])
+                self.assertIn(topic, answer)
+                self.assertEqual(metadata["topicSource"], "question")
+                self.assertFalse(metadata["fallbackUsed"])
+
     def test_diagnostics_do_not_echo_rejected_values(self):
         for value, reason in [
             (None, "missing_details"), ({"reason": "bad"}, "invalid_details"),
