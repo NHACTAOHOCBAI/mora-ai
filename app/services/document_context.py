@@ -125,13 +125,28 @@ def _normalize(text):
     return " ".join(unicodedata.normalize("NFC", text).split())
 
 
-def _contains_fragment(text, fragment):
+def _find_fragment(text, fragment):
     # Do not turn "pkt10" into "pkt1" or "0,53" into "0,5" by cropping the quote.
-    if fragment not in text:
-        return False
     left = r"(?<!\w)(?<!\d[.,])" if fragment[0].isdigit() else ""
     right = r"(?!\w|[.,]\d)" if fragment[-1].isdigit() else ""
-    return re.search(left + re.escape(fragment) + right, text) is not None
+    match = re.search(left + re.escape(fragment) + right, text) if fragment in text else None
+    if match:
+        return match[0]
+
+    # A model may format a prose quote as a list item. Preserve signs and source bullets.
+    if fragment.startswith("- ") and fragment[2:3].isalpha():
+        match = re.search(r"(?<!\w)" + re.escape(fragment[2:]) + right, text)
+        return match[0] if match else None
+
+    # A copied mid-sentence excerpt may start with a capital. Limit this to prose words.
+    word, separator, _ = fragment.partition(" ")
+    if not separator or len(word) < 3 or not word.isalpha() or not word[1:].islower():
+        return None
+    initial = word[0].swapcase()
+    if len(initial) != 1 or initial == word[0]:
+        return None
+    match = re.search(r"(?<!\w)" + re.escape(initial + fragment[1:]) + right, text)
+    return match[0] if match else None
 
 
 def _match_quote(quote, source):
@@ -139,20 +154,47 @@ def _match_quote(quote, source):
     prefix = source.get("tableContext", {}).get("prefix")
     if prefix and raw.startswith(prefix):
         # Neighbouring facts are separate excerpts, not contiguous lines in the original.
-        if any(_contains_fragment(_normalize(line), quote) for line in prefix.splitlines()):
-            return quote
+        for line in prefix.splitlines():
+            if matched := _find_fragment(_normalize(line), quote):
+                return matched
         raw = raw[len(prefix):]
     text = _normalize(raw)
     # A saved page can contain both ordinary text and a generated diagram description.
     before, marker, description = text.partition(DIAGRAM_LABEL)
     if source.get("chunkType") == "DIAGRAM" and not marker:
         before, description = "", text
-    if not quote.startswith(DIAGRAM_LABEL) and _contains_fragment(before, quote):
-        return quote
+    if not quote.startswith(DIAGRAM_LABEL) and (matched := _find_fragment(before, quote)):
+        return matched
     fragment = quote.removeprefix(DIAGRAM_LABEL).strip()
-    if fragment and not fragment.startswith(DIAGRAM_LABEL) and _contains_fragment(description, fragment):
-        return f"{DIAGRAM_LABEL} {fragment}"
+    if fragment and not fragment.startswith(DIAGRAM_LABEL):
+        if matched := _find_fragment(description, fragment):
+            return f"{DIAGRAM_LABEL} {matched}"
     return None
+
+
+def _split_bullet_quote(quote, source):
+    """Recover only complete, ordered bullet lines from a single source section."""
+    diagram_only = quote.startswith(DIAGRAM_LABEL)
+    parts = quote.removeprefix(DIAGRAM_LABEL).strip().removeprefix("- ").split(" - ")
+    if len(parts) < 2 or not all(part and part[0].isalpha() for part in parts):
+        return []
+
+    prefix = source.get("tableContext", {}).get("prefix") or ""
+    raw = source["text"].removeprefix(prefix)
+    before, marker, description = raw.partition(DIAGRAM_LABEL)
+    if source.get("chunkType") == "DIAGRAM" and not marker:
+        before, description = "", raw
+    sections = [(description, f"{DIAGRAM_LABEL} ")]
+    if not diagram_only:
+        sections.insert(0, (before, ""))
+    for text, label in sections:
+        lines = (_normalize(line) for line in text.splitlines())
+        for part in parts:
+            if not any(line == "- " + part for line in lines):
+                break
+        else:
+            return [label + part for part in parts]
+    return []
 
 
 def check_citations(citations, sources):
@@ -182,17 +224,17 @@ def check_citations(citations, sources):
         elif not candidates:
             reason = "page_not_found"
         else:
-            matched = None
             for candidate in candidates:
                 source = by_id[candidate]
                 matched = _match_quote(quote, source)
-                if matched:
-                    verified.append({
+                fragments = [matched] if matched else (_split_bullet_quote(quote, source) if sid else [])
+                if fragments:
+                    verified.extend({
                         "documentId": source["documentId"], "pageNumber": source["pageNumber"],
-                        "documentName": source.get("documentName"), "quote": matched, "sourceId": candidate,
-                    })
+                        "documentName": source.get("documentName"), "quote": fragment, "sourceId": candidate,
+                    } for fragment in fragments)
                     break
-            if matched:
+            if fragments:
                 continue
             reason = "quote_not_found"
         issue = {"index": index, "reason": reason, "sourceId": sid, "documentId": doc,

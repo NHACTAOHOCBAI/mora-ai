@@ -752,6 +752,7 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                     chunk_ids = {f"S{i}": src.get("chunkId") for i, src in enumerate(filtered_context, 1)}
                     annotate_eval_pages(citations, "citation_pages")
                     annotate_eval(proposed_count=len(proposed), verified_count=len(citations),
+                                  split_fragments_added=len(citations) + len(issues) - len(proposed),
                                   rejected_count=len(issues), validation_errors=sorted(errors),
                                   citationDetails={"rejected": issues, "missingDocumentIds": sorted(missing),
                                                    "accepted": [{"sourceId": c["sourceId"], "documentId": c["documentId"],
