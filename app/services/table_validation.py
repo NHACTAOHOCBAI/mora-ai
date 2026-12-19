@@ -100,7 +100,8 @@ _TOL = {"dung sai", "tolerance"}
 _UNIT = {"đơn vị", "đvt", "unit"}
 _DERIVED = re.compile(
     r"\b(tính|tổng|cộng|nhân|chênh lệch|quy đổi|đổi sang|so sánh|đối chiếu|trung bình|"
-    r"compare|calculate|convert|total|average|difference)\b|[×÷=]"
+    r"compare|calculate|convert|total|average|difference|"
+    r"đếm (?:số )?(?:dòng|hàng)|(?:bao nhiêu|mấy) (?:dòng|hàng))\b|[×÷=]"
 )
 _NUMBER = r"[+-]?\d+(?:[.,]\d+)?"
 _UNITS = r"mm|cm|km|kg|mg|ml|m|g|l|cái|%"
@@ -124,7 +125,7 @@ def _target(query, table):
     columns = [h for h in row["values"] if _norm(h) not in _TOL | _UNIT and _mentions(query, h)]
     if (not columns and _mentions(query, row["rowLabel"])
             and re.search(r"\b(?:cần|dùng|cắt) (?:mấy|bao nhiêu) (?:chi tiết|cái|chiếc)\b", query)
-            and not re.search(r"\b(?:tổng|tất cả|bao nhiêu dòng|mấy dòng)\b", query)):
+            and not re.search(r"\btất cả\b", query)):
         columns = [h for h in row["values"] if _norm(h) == "số lượng"]
     if len(columns) != 1:
         return None

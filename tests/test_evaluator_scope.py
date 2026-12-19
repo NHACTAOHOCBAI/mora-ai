@@ -39,6 +39,73 @@ class EvaluatorScopeTests(unittest.TestCase):
         self.assertEqual(payload["history"], history)
         self.assertEqual(payload["citedSources"], [dict(SOURCE, sourceId="S1")])
 
+    def test_delayed_ack_first_synthesis_receives_requirement_and_example_sources(self):
+        question = ("Bên gửi làm gì với pkt1 khi hết thời gian chờ ACK, "
+                    "và bên nhận làm gì khi nhận pkt1 trùng?")
+        diagram = dict(documentId=1, pageNumber=6, text="Gửi lại pkt1. Bên nhận phát hiện trùng và gửi lại ack1.")
+        draft = dict(
+            answer="Bên gửi truyền lại pkt1 khi bộ định thời hết hạn. Bên nhận phát hiện trùng và gửi lại ack1.",
+            hasSufficientInfo=True,
+            citations=[
+                dict(sourceId="S1", quote="Yêu cầu bộ định thời."),
+                dict(sourceId="S2", quote=diagram["text"]),
+            ],
+        )
+        with (
+            patch.object(chat, "get_client", return_value=Mock()),
+            patch.object(chat.MultiAgentOrchestrator, "route_agent", return_value=("RAG", chat.DEFAULT_SCOPE)),
+            patch.object(chat, "execute_plan", return_value=EvidenceResult(sources=[SOURCE, diagram])),
+            patch.object(chat, "generate", side_effect=[json.dumps(draft), json.dumps(PASS)]) as generate,
+        ):
+            result = chat.generate_chat_response(ChatRequest(question=question, history=[], document_ids=[1]))
+        self.assertTrue(result.answerFound)
+        self.assertEqual([citation.pageNumber for citation in result.citations], [4, 6])
+        self.assertEqual([call.kwargs["operation"] for call in generate.call_args_list],
+                         ["rag_generation", "rag_evaluation"])
+        synthesis = generate.call_args_list[0]
+        self.assertIn('"sourceId": "S1", "requirement": "Yêu cầu bộ định thời."', synthesis.args[2])
+        self.assertIn("[S2] TEXT", synthesis.args[2])
+        self.assertIn("trích chính dòng yêu cầu từ sourceId tương ứng", synthesis.args[3])
+        self.assertIn("Chỉ hỏi thời điểm bên nhận giải phóng gói đệm", synthesis.args[3])
+
+    def test_buffer_comparison_checks_requested_clauses_and_cited_sources(self):
+        question = ("Dữ liệu I/O đi qua bộ đệm cục bộ như thế nào, "
+                    "và bên nhận Selective Repeat giữ các gói đến sai thứ tự đến khi nào?")
+        sources = [
+            dict(documentId=1, pageNumber=15, text="CPU chuyển dữ liệu giữa bộ đệm cục bộ và bộ nhớ chính."),
+            dict(documentId=2, pageNumber=19, text="Bên nhận giữ các gói đến sai thứ tự đến khi nhận pkt2."),
+            dict(SOURCE, documentId=2),
+        ]
+        citations = [dict(sourceId=f"S{i}", quote=source["text"]) for i, source in enumerate(sources[:2], 1)]
+        supported = "CPU chuyển dữ liệu giữa bộ đệm cục bộ và bộ nhớ chính. Bên nhận giữ gói đến khi pkt2 tới."
+        missing = dict(PASS, is_complete=False, missing_points=["Thiếu thời điểm giải phóng gói đệm."])
+        unsupported = dict(missing, is_faithful=False, missing_points=["S2 hỗ trợ thời điểm nhận pkt2."])
+        for answer, cited, qc in [
+            (supported, citations, PASS),
+            (supported.split(".")[0] + ".", citations[:1], missing),
+            (supported, citations[:1], unsupported),
+        ]:
+            draft = dict(answer=answer, hasSufficientInfo=True, citations=cited)
+            with (
+                self.subTest(answer=answer, cited=len(cited)),
+                patch.object(chat, "get_client", return_value=Mock()),
+                patch.object(chat.MultiAgentOrchestrator, "route_agent", return_value=("RAG", chat.DEFAULT_SCOPE)),
+                patch.object(chat, "execute_plan", return_value=EvidenceResult(sources=sources)),
+                patch.object(chat, "generate", side_effect=[json.dumps(draft), json.dumps(qc)] * 2) as generate,
+            ):
+                result = chat.generate_chat_response(ChatRequest(question=question, history=[], document_ids=[1, 2]))
+            self.assertIs(result.answerFound, qc["is_complete"])
+            for call in generate.call_args_list[1::2]:
+                payload = json.loads(call.args[2])
+                self.assertEqual(payload["question"], question)
+                self.assertEqual([src["sourceId"] for src in payload["citedSources"]],
+                                 [citation["sourceId"] for citation in cited])
+                self.assertEqual(payload["sourceRequirements"], [
+                    {"sourceId": "S3", "requirement": "Yêu cầu bộ định thời."},
+                ])
+                self.assertIn("Bộ định thời ở bên gửi thuộc một bước khác.", call.args[3])
+                self.assertIn("thiếu hoặc thiếu trích dẫn trực tiếp", call.args[3])
+
     def test_retry_preserves_checks_and_conversation(self):
         history = [dict(sender="user", text="Đang hỏi về rdt3.0")]
         for answer, field, feedback in [

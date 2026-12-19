@@ -31,6 +31,27 @@ class TableValidationTests(unittest.TestCase):
         self.assertEqual(self.check("2 chi tiết.", "Túi trước và nắp túi trước cần mấy chi tiết?", table)[1],
                          "ambiguous_target")
 
+    def test_count_with_explicit_row_and_column_reaches_evaluator(self):
+        table = ("| Tên chi tiết | Số lượng | Ghi chú |\n|---|---|---|\n"
+                 "| Nắp túi trước | 2 | |\n| Túi trước | 1 | |\n"
+                 "| Áo yếm trước | 2 | |\n| Áo yếm sau | 2 | |")
+        question = "Trong bảng cắt vải chính, có bao nhiêu dòng ghi Số lượng bằng hàng Nắp túi trước?"
+        answer = "Có 3 dòng."
+        self.assertEqual(self.check(answer, question, table)[:2], ("skipped", "derived_or_comparison"))
+        source = dict(SOURCE, text=table)
+        generated = dict(answer=answer, hasSufficientInfo=True,
+                         citations=[dict(CITATION, quote=table.splitlines()[2])])
+        with (
+            patch.object(chat, "get_client", return_value=Mock()),
+            patch.object(chat.MultiAgentOrchestrator, "route_agent", return_value=("RAG", chat.DEFAULT_SCOPE)),
+            patch.object(chat, "execute_plan", return_value=EvidenceResult(sources=[source])),
+            patch.object(chat, "generate", side_effect=[json.dumps(generated), json.dumps(PASS)]) as generate,
+        ):
+            result = chat.generate_chat_response(ChatRequest(question=question, history=[], document_ids=[2]))
+        self.assertTrue(result.answerFound)
+        self.assertEqual([call.kwargs["operation"] for call in generate.call_args_list],
+                         ["rag_generation", "rag_evaluation"])
+
     def test_quantity_lookup_with_blank_optional_column(self):
         table = ("| Chi tiết | Số lượng | Ghi chú |\n|---|---|---|\n"
                  "| Nắp hộp | 2 | |\n| Đáy hộp | 7 | |")
