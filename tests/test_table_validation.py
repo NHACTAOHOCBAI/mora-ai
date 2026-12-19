@@ -22,6 +22,23 @@ PASS = dict(is_complete=True, is_faithful=True, score=1, missing_points=[], nume
 
 
 class TableValidationTests(unittest.TestCase):
+    def test_nested_row_names_respect_separate_mentions(self):
+        table = ("| Tên chi tiết | Số lượng | Ghi chú |\n|---|---|---|\n"
+                 "| Nắp túi trước | 2 | |\n| Túi trước | 1 | |")
+        self.assertEqual(self.check("2 chi tiết.", "Nắp túi trước cần mấy chi tiết?", table)[0], "accepted")
+        self.assertEqual(self.check("1 chi tiết.", "Nắp túi trước cần mấy chi tiết?", table)[1],
+                         "table_value_mismatch")
+        self.assertEqual(self.check("2 chi tiết.", "Túi trước và nắp túi trước cần mấy chi tiết?", table)[1],
+                         "ambiguous_target")
+
+    def test_quantity_lookup_with_blank_optional_column(self):
+        table = ("| Chi tiết | Số lượng | Ghi chú |\n|---|---|---|\n"
+                 "| Nắp hộp | 2 | |\n| Đáy hộp | 7 | |")
+        question = "Nắp hộp cần mấy cái?"
+        self.assertEqual(self.check("Cần 2 cái.", question, table)[0], "accepted")
+        self.assertEqual(self.check("Cần 9 cái.", question, table)[1], "table_value_mismatch")
+        self.assertEqual(self.check("Có 2 dòng.", "Bảng nắp hộp có mấy dòng?", table)[0], "skipped")
+
     def check(self, answer, question=QUESTION, table=TABLE, task=""):
         context = [dict(SOURCE, text=table, evidenceTask=task)]
         tables = prepare_tables(question, context, 48000)

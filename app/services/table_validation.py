@@ -20,6 +20,25 @@ def _mentions(text, name):
     return bool(re.search(r"(?<!\w)" + re.escape(_norm(name)) + r"(?!\w)", text))
 
 
+def _matching_rows(query, rows):
+    # A name contained only inside a longer explicit name does not identify a second row.
+    explicit = [row for row in rows if _mentions(query, row["rowLabel"])]
+    if not explicit:
+        words = set(re.findall(r"\w+", query))
+        return [row for row in rows if set(re.findall(r"\w+", _norm(row["rowLabel"]))) <= words]
+    matched = []
+    for row in explicit:
+        label = _norm(row["rowLabel"])
+        remaining = query
+        for other in explicit:
+            longer = _norm(other["rowLabel"])
+            if len(longer) > len(label) and _mentions(longer, label):
+                remaining = re.sub(r"(?<!\w)" + re.escape(longer) + r"(?!\w)", " ", remaining)
+        if _mentions(remaining, label):
+            matched.append(row)
+    return matched
+
+
 def _related_rows(text, query):
     lines = parse_table(text)
     if not lines:
@@ -31,8 +50,7 @@ def _related_rows(text, query):
     rows = []
     for line in lines[2:]:
         cells = _cells(line)
-        if not all(cells):
-            # An unrelated incomplete row must not suppress the complete rows.
+        if len(cells) != len(headers):
             continue
         # Score labels, not numbers that might happen to occur in the question.
         labels = [cell for cell in cells if any(c.isalpha() for c in cell)]
@@ -67,8 +85,7 @@ def prepare_tables(question, sources, budget):
             continue
         sid = f"S{i}"
         # A fourth matching label can make the answer ambiguous even if omitted from the prompt.
-        words = set(re.findall(r"\w+", query))
-        covered = [row for row in rows if set(re.findall(r"\w+", _norm(row["rowLabel"]))) <= words]
+        covered = _matching_rows(query, rows)
         data = {"sourceId": sid, "rows": rows[:3], "uniqueLabel": len(covered) == 1}
         if context.get("unit"):
             data["unit"] = _norm(context["unit"])
@@ -100,12 +117,15 @@ def _decimal(value):
 
 
 def _target(query, table):
-    words = set(re.findall(r"\w+", query))
-    rows = [row for row in table["rows"] if set(re.findall(r"\w+", _norm(row["rowLabel"]))) <= words]
+    rows = _matching_rows(query, table["rows"])
     if len(rows) != 1 or not table["uniqueLabel"]:
         return None
     row = rows[0]
     columns = [h for h in row["values"] if _norm(h) not in _TOL | _UNIT and _mentions(query, h)]
+    if (not columns and _mentions(query, row["rowLabel"])
+            and re.search(r"\b(?:cần|dùng|cắt) (?:mấy|bao nhiêu) (?:chi tiết|cái|chiếc)\b", query)
+            and not re.search(r"\b(?:tổng|tất cả|bao nhiêu dòng|mấy dòng)\b", query)):
+        columns = [h for h in row["values"] if _norm(h) == "số lượng"]
     if len(columns) != 1:
         return None
     return row, columns[0]

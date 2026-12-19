@@ -48,8 +48,19 @@ def _topic_error(topic, question, tasks, history):
 
 
 def _question_topic(question):
-    """Recover only a single explicit subject and attribute from the user's question."""
+    """Recover explicit requested information from the user's question."""
     text = _clean(question).rstrip(" ?.!")
+    measurement_request = re.fullmatch(
+        r"cho (?:mình|tôi|em) ((?:chiều (?:dài|rộng|cao)|dài|rộng|cao|ngang|kích thước|số đo) "
+        r".+?)(?: (?:được )?ghi trong (?:bảng|tài liệu)| theo (?:bảng|tài liệu))?",
+        text, re.I,
+    )
+    if measurement_request:
+        topic = measurement_request[1]
+        if not re.search(r"\b(?:hoặc|hay|nó|này|đó|khi|nếu|không)\b", topic, re.I) and not _topic_error(
+            topic, text, [], []
+        ):
+            return topic[:1].lower() + topic[1:]
     delay = re.fullmatch(
         r"độ trễ(?: chính xác)? từ khi [^?]+ đến khi [^?]+ là bao nhiêu "
         r"(microgiây|mili giây|nano giây|ms)(?: theo (?:slide|tài liệu))?", text, re.I)
@@ -117,11 +128,12 @@ def refusal_response(details, question, sources, history):
     metadata = {}
     if diagnostic:
         metadata["topicError"] = diagnostic
-        topic = _question_topic(question) if info.reason in ("unknown", "missing_information") else None
+        topic = _question_topic(question)
         if not topic:
             return FALLBACK, dict(metadata, reason="unknown", responseMode="fallback", fallbackUsed=True)
         metadata["topicSource"] = "question"
-        info = InsufficientEvidence(reason="missing_information", missingInformation=topic)
+        reason = "missing_information" if info.reason == "unknown" else info.reason
+        info = InsufficientEvidence(reason=reason, missingInformation=topic)
     if info.reason == "out_of_scope":
         answer = f"Trong tài liệu đang chọn, mình chưa tìm thấy thông tin về {topic}."
         if info.suggestion == "select_document":
