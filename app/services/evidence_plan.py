@@ -224,7 +224,6 @@ def execute_plan(client, model, question, plan, scope, catalog, explicit, search
     budget = ReadBudget((started_at if started_at is not None else time.monotonic()) + RETRIEVAL_SECONDS)
     seen = set()
     kept_chunks = {}
-    matched_tables = set()
     hit_read_limit = False
     tasks = plan.tasks or [
         EvidenceTask(action="search" if scope.mode == "targeted" else "read", query=question.strip()[:500]),
@@ -298,8 +297,6 @@ def execute_plan(client, model, question, plan, scope, catalog, explicit, search
                         if source["documentId"] not in task_catalog or not source["text"].strip():
                             continue
                         key = (source["documentId"], source.get("chunkId"))
-                        if source.get("tableMatch") and source.get("chunkType") == "TABLE" and key[1]:
-                            matched_tables.add(key)
                         previous = kept_chunks.get(key)
                         if previous is not None:
                             # Share a retrieved chunk across subtasks without charging its text twice.
@@ -316,7 +313,6 @@ def execute_plan(client, model, question, plan, scope, catalog, explicit, search
                             break
                         budget.chars -= cost
                         evidence = {**source, "evidenceTask": task.query}
-                        evidence.pop("tableMatch", None)
                         result.sources.append(evidence)
                         if source.get("chunkId"):
                             kept_chunks[key] = evidence
@@ -391,9 +387,6 @@ def execute_plan(client, model, question, plan, scope, catalog, explicit, search
         result.notice = pending_subject
         result.terminal_branch = True
         annotate_eval(reason="subject_clarification")
-    # Order only after budgeting and merging all tasks, before assigning citation IDs.
-    if matched_tables:
-        result.sources.sort(key=lambda src: (src["documentId"], src.get("chunkId")) not in matched_tables)
     if not result.sources and not result.notice and hit_read_limit:
         result.notice = NARROW_SCOPE
     logger.info("RAG plan completed: rounds={}, tasks={}, sources={}, limited={}",

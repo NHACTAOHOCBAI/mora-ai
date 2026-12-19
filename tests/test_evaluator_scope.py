@@ -29,7 +29,6 @@ class EvaluatorScopeTests(unittest.TestCase):
         original = self.evaluate(QUESTION, "Tìm cơ chế định thời")
         expanded = self.evaluate(QUESTION, "Tìm cả cách xử lý ACK trùng lặp")
         self.assertEqual(original, expanded)
-        self.assertEqual(original["sourceRequirements"][0]["requirement"], "Yêu cầu bộ định thời.")
         for question in [QUESTION + " Còn ACK trùng lặp?", "So sánh chỉ cotton và Polyester"]:
             self.assertEqual(self.evaluate(question, "Tìm một ý")["question"], question)
 
@@ -63,10 +62,7 @@ class EvaluatorScopeTests(unittest.TestCase):
         self.assertEqual([call.kwargs["operation"] for call in generate.call_args_list],
                          ["rag_generation", "rag_evaluation"])
         synthesis = generate.call_args_list[0]
-        self.assertIn('"sourceId": "S1", "requirement": "Yêu cầu bộ định thời."', synthesis.args[2])
         self.assertIn("[S2] TEXT", synthesis.args[2])
-        self.assertIn("trích chính dòng yêu cầu từ sourceId tương ứng", synthesis.args[3])
-        self.assertIn("Chỉ hỏi thời điểm bên nhận giải phóng gói đệm", synthesis.args[3])
 
     def test_buffer_comparison_checks_requested_clauses_and_cited_sources(self):
         question = ("Dữ liệu I/O đi qua bộ đệm cục bộ như thế nào, "
@@ -100,10 +96,6 @@ class EvaluatorScopeTests(unittest.TestCase):
                 self.assertEqual(payload["question"], question)
                 self.assertEqual([src["sourceId"] for src in payload["citedSources"]],
                                  [citation["sourceId"] for citation in cited])
-                self.assertEqual(payload["sourceRequirements"], [
-                    {"sourceId": "S3", "requirement": "Yêu cầu bộ định thời."},
-                ])
-                self.assertIn("Bộ định thời ở bên gửi thuộc một bước khác.", call.args[3])
                 self.assertIn("thiếu hoặc thiếu trích dẫn trực tiếp", call.args[3])
 
     def test_retry_preserves_checks_and_conversation(self):

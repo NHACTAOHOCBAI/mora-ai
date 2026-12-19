@@ -8,7 +8,6 @@ import pypdfium2
 from loguru import logger
 from app.core.config import settings
 from app.services.openai_service import RetryableGenerationError, get_client, generate
-from app.services.diagram_layout import layout_notes, page_layout
 
 
 MAX_IMAGE_EDGE = 2400
@@ -18,6 +17,10 @@ IMAGE_INSTRUCTIONS = (
     "Trích xuất nội dung nhìn thấy trên ảnh một trang PDF thành Markdown. "
     "Giữ ngôn ngữ, thứ tự đọc, cấp tiêu đề Markdown (#, ##, ###), gạch đầu dòng, thuật ngữ và số liệu nguyên gốc. "
     "Giữ bảng bằng Markdown và công thức bằng LaTeX nếu đọc được. "
+    "Đọc đường kẻ ô và phạm vi tiêu đề trước khi chuyển bảng. Với ô gộp ngang chứa một giá trị "
+    "áp dụng cho nhiều cột cùng nhóm, lặp nguyên giá trị vào từng cột mà ô đó trải qua. "
+    "Chỉ lặp khi đường biên ô gộp xác nhận phạm vi; giữ ô thực sự trống là trống. "
+    "Không gán giá trị giữa ô gộp vào riêng cột gần vị trí chữ và không nội suy số đo. "
     "Đặt mô tả sơ đồ, biểu đồ và hình ảnh dưới dòng nhãn riêng [MÔ TẢ SƠ ĐỒ / HÌNH ẢNH], "
     "tách khỏi phần chép chữ. Chỉ mô tả chi tiết và quan hệ nhìn thấy được. "
     "Khi có nhiều hình, giữ nhãn (a), (b) và vị trí trái, phải, trên, dưới nếu nhìn rõ. "
@@ -91,15 +94,6 @@ def parse_pdf_images(pdf_bytes, deadline):
                     raise TimeoutError("PDF parsing deadline exceeded")
                 png = _render_png(document, page_index)
                 text = _read_page_image(client, model, png, deadline)
-                if "[MÔ TẢ SƠ ĐỒ / HÌNH ẢNH]" in text:
-                    try:
-                        with _PDFIUM_LOCK, closing(document[page_index]) as page:
-                            notes = layout_notes(page_layout(page))
-                        if notes:
-                            text = text.replace("[MÔ TẢ SƠ ĐỒ / HÌNH ẢNH]",
-                                                "[MÔ TẢ SƠ ĐỒ / HÌNH ẢNH]\n" + notes, 1)
-                    except (ValueError, IndexError, pypdfium2.PdfiumError):
-                        logger.warning("No reliable text positions on page {}", page_num)
                 pages.append({"pageNumber": page_num, "text": text})
                 del png
             except Exception as error:

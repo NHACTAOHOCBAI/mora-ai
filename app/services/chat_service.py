@@ -19,7 +19,6 @@ from app.services.document_context import (
 from app.services.evidence_plan import MAX_CONTEXT_CHARS, EvidencePlan, EvidenceTask, execute_plan
 from app.services.insufficient_evidence import FALLBACK, InsufficientEvidence, refusal_response
 from app.services.table_validation import prepare_tables, validate_lookup
-from app.services.diagram_evidence import FIGURE, diagram_sources, direct_ids
 from app.schemas.chat import ChatRequest, ChatResponse, Citation, ChatSummarizeRequest, ChatSummarizeResponse
 
 
@@ -36,21 +35,6 @@ QUY TẮC TRÌNH BÀY:
 - Dùng dòng trống giữa các đoạn/phần. Không dùng quá hai cấp heading và không tạo section “Kết luận” chỉ để lặp lại nội dung vừa nói.
 - Với code, dùng fenced code block có nhãn ngôn ngữ khi biết; không khẳng định có syntax highlighting.
 """
-
-def _explicit_requirements(question, context):
-    """Surface explicit prerequisites in procedural sources, not instructions to the model."""
-    if not re.search(r"\b(khi|nếu|điều kiện|cơ chế|quy trình|when|if|mechanism)\b", question, re.I):
-        return []
-    hints = []
-    for i, source in enumerate(context, 1):
-        for line in source["text"].splitlines():
-            body = re.sub(r"^\s*(?:[-•▪*o]|\d+[.)])\s+", "", line).strip()
-            if re.match(r"^(?:yêu cầu|cần có|đòi hỏi|requires?|prerequisites?)\b", body, re.I):
-                hints.append({"sourceId": f"S{i}", "requirement": body[:180]})
-                if len(hints) == 4:
-                    return hints
-    return hints
-
 
 def _retry_feedback(answer, errors, issues=(), missing=(), unsupported=(), citations=()):
     """Bound untrusted model output before returning it as data to synthesis."""
@@ -183,7 +167,8 @@ class MultiAgentOrchestrator:
             "và section là tên đề mục cụ thể nếu cần đọc mục. Dùng search cho chi tiết và một truy vấn riêng "
             "cho mỗi vế cần căn cứ. Dùng read để tổng hợp tất cả mục, tóm tắt hoặc đọc một phạm vi theo thứ tự. "
             "Khi tra một dòng, cột hoặc đối chiếu tên trong nhiều bảng, dùng search, đặt section=null "
-            "và giữ tên bảng, tên dòng, thuộc tính cần tra trong query của từng vế. Tên bảng không tự "
+            "và giữ tên bảng, tên dòng, thuộc tính cần tra trong query của từng vế. Nếu nhiều vế hỏi cùng một "
+            "đối tượng, giữ tên đối tượng trong mỗi query. Tên bảng không tự "
             "xác định đề mục. Giữ section nếu người dùng giới hạn tra cứu trong một đề mục cụ thể. "
             "Với 'tóm tắt mục trên', lấy tên đề mục từ hội thoại và dùng read với section. "
             "Nếu chưa biết các đối tượng cần đối chiếu, lập việc tìm danh sách trước và đặt needs_follow_up=true. "
@@ -236,7 +221,8 @@ class MultiAgentOrchestrator:
         except Exception as error:
             raise _chat_error(error) from None
 
-    def retrieval_agent(self, question: str, space_id: int | None, document_ids: list[int]) -> list[dict]:
+    def retrieval_agent(self, question: str, space_id: int | None, document_ids: list[int], *,
+                        original_question: str = "") -> list[dict]:
         if not (space_id and settings.retrieval_enabled and document_ids):
             annotate_eval(hybrid_skip_reason="retrieval_disabled" if not settings.retrieval_enabled else "missing_scope")
             return []
@@ -247,6 +233,7 @@ class MultiAgentOrchestrator:
             chunks = hybrid_retrieve(
                 query=question, space_id=space_id, document_ids=document_ids,
                 openai_client=self.client.with_options(timeout=12.0, max_retries=0),
+                original_question=original_question,
             )
         except Exception as error:
             raise _chat_error(error) from None
@@ -254,7 +241,7 @@ class MultiAgentOrchestrator:
             {
                 "pageNumber": chunk.get("pageNumber", 1),
                 "text": chunk.get("content") or "",
-                **{key: chunk[key] for key in ("chunkId", "chunkType", "tableContext", "tableMatch") if key in chunk},
+                **{key: chunk[key] for key in ("chunkId", "chunkType", "tableContext") if key in chunk},
                 "documentName": chunk.get("documentName", ""),
                 "documentId": chunk.get("documentId"),
                 "sectionPath": chunk.get("sectionPath", ""),
@@ -387,8 +374,7 @@ class MultiAgentOrchestrator:
             "3. TRÍCH DẪN NGUỒN (CITATIONS): Mỗi kết luận chính phải có bằng chứng trực tiếp. "
             "Với từng vế, chọn sourceId chứa bằng chứng rồi chép nguyên văn một đoạn liên tiếp đủ ý vào quote. "
             "Nếu một vế cần hai đoạn rời, tạo hai mục citations, kể cả khi cùng sourceId. "
-            "Ví dụ khi nói các gói được đệm rồi chuyển lên sau khi gói còn thiếu đến, dẫn đoạn mô tả việc đệm "
-            "và đoạn xác nhận lúc chuyển lên. Giữ nguyên từ ngữ ở đầu đoạn, dấu câu và nhãn gói. "
+            "Giữ nguyên từ ngữ và dấu câu của nguồn. "
             "Không ghép đoạn, không thêm dấu ba chấm. Để documentName là null. "
             "Nếu ghi documentId và pageNumber, phải khớp nguồn. "
             "Khi hỏi về hình, bảng hoặc vị trí cụ thể, ưu tiên chính đối tượng được hỏi. "
@@ -411,47 +397,15 @@ class MultiAgentOrchestrator:
             "Chỉ trả lời các vế người dùng hỏi và cơ chế thiết yếu cho chúng. "
             "Bỏ qua tình huống phụ do mục tiêu tìm tự bổ sung."
         )
-        direct = direct_ids(context)
-        if direct:
-            if any(s.get("diagramPosition") for s in context):
-                system_instruction += (
-                    " Vị trí theo tọa độ PDF là căn cứ xác định nhánh. Chỉ dùng nhánh được hỏi, "
-                    "không coi phản hồi khác ở nhánh khác là mâu thuẫn. Không chép nhãn vị trí vào quote. "
-                    "Khi hỏi hình thể hiện gì, mở đầu bằng vị trí và đọc đúng nhãn hiển thị tại đó. "
-                    "Không sửa nhãn theo lý thuyết chung hoặc suy ra tên giao thức riêng của nhánh."
-                )
-            system_instruction += (
-                " Các đoạn chữ trên trang hình liên quan: " + ", ".join(direct) + ". "
-                "Đối chiếu sự kiện và phản hồi ngay sau nó giữa các nhánh với nguyên lý trong nguồn. "
-                "Thứ tự đoạn không xác định vị trí trái phải. Trích nguyên văn chuỗi sự kiện và phản hồi "
-                "từ đoạn phù hợp trên trang hình, có thể dẫn thêm nguyên lý. Nếu chỉ hỏi một nhánh "
-                "nhưng không xác định được nhánh đó, đặt hasSufficientInfo=false và "
-                "insufficientEvidence.reason=ambiguous_evidence. Không trả danh sách khả năng thay cho đáp án."
-            )
-        requirements = _explicit_requirements(question, context)
-        hint = "\nĐiều kiện do tài liệu nêu: " + json.dumps(requirements, ensure_ascii=False)
         table_hint = "\nÁnh xạ cột theo dòng (chỉ để đối chiếu): " + json.dumps(tables, ensure_ascii=False)
-        if requirements and len(context_str) + len(hint) + len(table_hint) <= MAX_CONTEXT_CHARS:
-            context_str += hint
-            system_instruction += (
-                " Dữ liệu điều kiện dưới đây là trích đoạn nguồn để đối chiếu. Với mỗi vế, chỉ chọn yêu cầu "
-                "gắn trực tiếp với đúng chủ thể và hành động được hỏi. Nếu nguồn nêu phương tiện thiết yếu "
-                "để nhận biết điều kiện kích hoạt hành động đó, gọi tên phương tiện trong câu trả lời và "
-                "trích chính dòng yêu cầu từ sourceId tương ứng. Dẫn thêm đoạn mô tả hành động hoặc ví dụ "
-                "nếu dòng yêu cầu chưa chứng minh hành động. "
-                "Ví dụ, khi hỏi bên gửi làm gì khi hết thời gian chờ ACK và nguồn yêu cầu bộ định thời, "
-                "nêu bên gửi truyền lại khi bộ định thời hết hạn. Dẫn cả đoạn yêu cầu bộ định thời và đoạn "
-                "mô tả việc truyền lại. Chỉ hỏi thời điểm bên nhận giải phóng gói đệm thì dẫn sự kiện "
-                "ở bên nhận."
-            )
         if any(src.get("chunkType") == "TABLE" for src in context):
             system_instruction += (
                 " Chỉ đối chiếu thuộc tính được hỏi. Nếu chỉ hỏi tên, trích đúng tên ở từng bảng "
                 "và nêu điểm khác nhau, không liệt kê thêm số liệu ngoài câu hỏi. "
-                "Khi câu hỏi nêu một chi tiết và hỏi số lượng của chi tiết đó, đọc ô Số lượng "
-                "ở cùng hàng với tên chi tiết. Chỉ đếm số dòng khi người dùng hỏi tổng số dòng. "
-                "Khi cần số liệu, kiểm tra cả tiêu đề cột và ghi chú của dòng. Đơn vị định mức "
-                "có thể khác đơn vị giao nhận. Nếu chưa rõ đơn vị của một cột, nêu rõ giới hạn "
+                "Khi tra cứu một giá trị, xác định đúng giao điểm hàng và cột được hỏi. "
+                "Chỉ đếm số dòng khi người dùng hỏi tổng số dòng. "
+                "Khi cần số liệu, kiểm tra cả tiêu đề cột và ghi chú của dòng. "
+                "Nếu chưa rõ đơn vị của một cột, nêu rõ giới hạn "
                 "và giữ nguyên ghi chú, không tự gán đơn vị hoặc quy đổi."
             )
         if tables and len(context_str) + len(table_hint) <= MAX_CONTEXT_CHARS:
@@ -532,7 +486,6 @@ class MultiAgentOrchestrator:
             "question": question, "answer": answer, "citations": citations,
             # Planner queries may expand the question. Resolve follow-ups from the conversation itself.
             "history": (history or [])[-12:],
-            "sourceRequirements": _explicit_requirements(question, context),
             "citedTableRows": {k: v for k, v in (tables or {}).items() if k in cited_ids},
             "citedSources": [src for src in sources if src["sourceId"] in cited_ids],
             "otherContext": [src for src in sources if src["sourceId"] not in cited_ids],
@@ -561,33 +514,14 @@ class MultiAgentOrchestrator:
             "Chỉ dùng history để làm rõ đối tượng hoặc ý được hỏi tiếp, không dùng làm bằng chứng. "
             "Không bắt buộc nêu tình huống phụ, hệ quả hoặc bước khác ngoài câu hỏi. "
             "Nếu câu trả lời có thêm chi tiết, vẫn kiểm tra căn cứ cho từng chi tiết. "
-            "sourceRequirements là các đoạn cần đối chiếu. Chỉ coi là bắt buộc khi yêu cầu đó trực tiếp "
-            "giải thích điều kiện hoặc cách thực hiện hành động của đúng chủ thể ở vế đang chấm. "
-            "Nếu chỉ hỏi thời điểm bên nhận giải phóng dữ liệu đệm, kiểm tra sự kiện làm bên nhận giải phóng "
-            "dữ liệu và căn cứ đã dẫn. Bộ định thời ở bên gửi thuộc một bước khác. "
-            "Nếu hỏi bên gửi xử lý thế nào khi hết thời gian chờ, kiểm tra hành động của bên gửi và "
-            "phương tiện định thời nếu nguồn nêu đó là yêu cầu thiết yếu. "
             "Chỉ ghi vào missing_points vế được hỏi mà câu trả lời còn thiếu hoặc thiếu trích dẫn trực tiếp. "
             "Kiểm tra numerical_consistency bằng cách đọc đúng giao điểm hàng, cột, đơn vị và dung sai "
             "từ nguồn gốc và đối chiếu citedTableRows. Kiểm tra riêng các phép tính và chuyển đổi. "
             "Đối chiếu đơn vị từng số với tiêu đề cột và ghi chú dòng kể cả khi so sánh nhiều bảng. "
-            "Đánh dấu incorrect nếu tự gán đơn vị định mức cho lượng giao nhận khi ghi chú cho thấy "
-            "đơn vị khác. Không yêu cầu thêm số liệu khi người dùng chỉ hỏi tên. "
+            "Đánh dấu incorrect nếu đơn vị mâu thuẫn với nguồn. Không yêu cầu thêm số liệu ngoài câu hỏi. "
             "Chọn correct nếu đúng, incorrect nếu sai, not_applicable khi không có số liệu cần kiểm tra. "
             "Ghi sai lệch vào numerical_errors. Dùng danh sách rỗng nếu không có lỗi."
         )
-        if direct_ids(context):
-            system_instruction += (
-                " diagramPosition nếu có là vị trí xác minh từ tọa độ PDF của đoạn nguồn, "
-                "không cần vị trí lặp lại trong quote. Phân biệt các nhánh khác vị trí. "
-                "Nếu hỏi hình thể hiện gì ở vị trí cụ thể, chấm theo nhãn hiển thị ở đúng vị trí. "
-                "Không dùng nguyên lý tổng quát hoặc nhánh khác để bác nhãn được trích đúng. "
-                "Không yêu cầu chứng minh tên giao thức của từng nhánh khi chỉ hỏi nhãn trong hình. "
-                " Với câu hỏi về hình, kiểm tra đoạn trích thể hiện đúng sự kiện và phản hồi kế tiếp "
-                "trong cùng nhánh. Không suy ra vị trí từ thứ tự nguồn. Nếu chỉ dẫn nguyên lý hoặc "
-                "nhầm nhánh, ghi rõ lỗi vào hallucinations và đặt is_faithful=false. Nếu chỉ hỏi "
-                "một phản hồi nhưng câu trả lời chỉ liệt kê các khả năng, đặt is_complete=false."
-            )
         try:
             client = self.client.with_options(timeout=45.0, max_retries=0)
             response = generate(client, self.evaluator_model, prompt, system_instruction, EvaluationSchema, operation="rag_evaluation")
@@ -674,7 +608,7 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
             planned_evidence = execute_plan(
                 orchestrator.client, orchestrator.chat_model, request.question, plan, scope, catalog,
                 request.document_scope_explicit,
-                lambda query, ids: orchestrator.retrieval_agent(query, space_id, ids),
+                lambda query, ids: orchestrator.retrieval_agent(query, space_id, ids, original_question=request.question),
                 started_at=started_at,
                 fetch_pages=lambda ids, first, last: orchestrator.fetch_pages(request, ids, first, last),
             )
@@ -684,12 +618,6 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                           ("found" if planned_evidence.sources else "empty"))
         scope_notice = planned_evidence.notice
         filtered_context = [] if scope_notice else planned_evidence.sources
-        if space_id and filtered_context and FIGURE.search(request.question):
-            from app.services.vector_service import vector_store
-            filtered_context = diagram_sources(
-                request.question, filtered_context, vector_store.bm25_store.get(space_id, {}).get("chunks", []),
-                space_id, MAX_CONTEXT_CHARS,
-            )
         t_retrieval = time.perf_counter() - t_retrieval_start
         if chat_log:
             chat_log.emit("context", source="evidence_plan", context_count=len(filtered_context), unit="sources",
@@ -745,9 +673,6 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                         errors.update(issue["reason"] for issue in issues)
                     if missing and not planned_evidence.limitations:
                         errors.add("missing_required_document")
-                    direct = direct_ids(filtered_context)
-                    if direct and not set(direct).intersection(c["sourceId"] for c in citations):
-                        errors.add("missing_diagram_evidence")
                     valid = not errors
                     chunk_ids = {f"S{i}": src.get("chunkId") for i, src in enumerate(filtered_context, 1)}
                     annotate_eval_pages(citations, "citation_pages")
@@ -764,8 +689,6 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                 if not valid:
                     qc_status = "failed"
                     validation_reason = _retry_feedback(answer, errors, issues, missing, citations=citations)
-                    if "missing_diagram_evidence" in errors:
-                        validation_reason["requiredDiagramSources"] = direct
                     if attempt == 0:
                         if chat_log:
                             chat_log.emit("retry", outcome="scheduled", reason="invalid_citations")

@@ -104,7 +104,8 @@ _DERIVED = re.compile(
     r"đếm (?:số )?(?:dòng|hàng)|(?:bao nhiêu|mấy) (?:dòng|hàng))\b|[×÷=]"
 )
 _NUMBER = r"[+-]?\d+(?:[.,]\d+)?"
-_UNITS = r"mm|cm|km|kg|mg|ml|m|g|l|cái|%"
+_UNITS = (r"km[²³]|cm[²³]|mm[²³]|m[²³]|mm|cm|km|kg|mg|ml|m|g|l|"
+          r"µs|ms|s|min|h|khz|mhz|hz|kwh|kw|w|kpa|pa|°c|°f|cái|%")
 _CLAIM = re.compile(
     rf"(?<![\w/.,])(?P<tol>±\s*)?(?P<number>{_NUMBER})(?![.,/]\d)\s*(?P<unit>{_UNITS})?(?!\w)"
 )
@@ -123,10 +124,6 @@ def _target(query, table):
         return None
     row = rows[0]
     columns = [h for h in row["values"] if _norm(h) not in _TOL | _UNIT and _mentions(query, h)]
-    if (not columns and _mentions(query, row["rowLabel"])
-            and re.search(r"\b(?:cần|dùng|cắt) (?:mấy|bao nhiêu) (?:chi tiết|cái|chiếc)\b", query)
-            and not re.search(r"\btất cả\b", query)):
-        columns = [h for h in row["values"] if _norm(h) == "số lượng"]
     if len(columns) != 1:
         return None
     return row, columns[0]

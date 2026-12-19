@@ -60,36 +60,7 @@ class EvidencePlanTests(unittest.TestCase):
                                 dict(page(9, "B"), chunkType="TABLE")], "", [], limitations=[], tables={})
         instruction = generate.call_args.args[3]
         self.assertIn("Nếu chỉ hỏi tên", instruction)
-        self.assertIn("đơn vị giao nhận", instruction)
-
-    def test_retrieval_agent_passes_match_to_final_source_order(self):
-        hits = [
-            dict(documentId=1, pageNumber=2, chunkId="img", chunkType="DIAGRAM", content="image"),
-            dict(documentId=1, pageNumber=8, chunkId="row", chunkType="TABLE",
-                 content="Cotton", tableMatch=True),
-        ]
-        with patch.object(chat_service.settings, "retrieval_enabled", True), patch(
-            "app.services.retrieval_service.hybrid_retrieve", return_value=hits
-        ):
-            result = self.execute([{"action": "search", "query": "cotton"}], [],
-                search=lambda q, ids: chat_service.MultiAgentOrchestrator.retrieval_agent(Mock(), q, 14, ids))
-        self.assertEqual([(s["pageNumber"], s["text"]) for s in result.sources],
-                         [(8, "Cotton"), (2, "image")])
-
-    def test_prioritize_matched_tables_after_merging_search_tasks(self):
-        first = dict(page(8, "Cotton"), chunkId="a", chunkType="TABLE")
-        second = dict(page(9, "Polyester"), chunkId="b", chunkType="TABLE", tableMatch=True)
-        unrelated = dict(page(7, "Other table"), chunkId="c", chunkType="TABLE")
-        image = dict(page(10, "Diagram"), chunkId="d", chunkType="DIAGRAM")
-        search = Mock(side_effect=[[image, unrelated, first], [dict(first, tableMatch=True), second]])
-        result = self.execute([
-            {"action": "search", "query": "cotton"},
-            {"action": "search", "query": "polyester"},
-        ], [], search=search)
-        self.assertEqual([s["chunkId"] for s in result.sources], ["a", "b", "d", "c"])
-        self.assertEqual(result.sources[0]["evidenceTask"], "cotton\npolyester")
-        self.assertTrue(all("tableMatch" not in s for s in result.sources))
-        self.assertNotIn("tableMatch", first)
+        self.assertIn("tiêu đề cột và ghi chú của dòng", instruction)
 
     def test_overlapping_tasks_share_chunks_without_merging_distinct_tables(self):
         first = dict(page(8, "Cotton"), chunkId="a")
