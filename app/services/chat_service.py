@@ -349,7 +349,10 @@ class MultiAgentOrchestrator:
                 context_str += f"Mục tiêu tìm căn cứ: {item['evidenceTask']}\n"
             if item.get("diagramPosition"):
                 context_str += f"Vị trí của S{i} theo tọa độ PDF: {item['diagramPosition']}\n"
-            context_str += f"[S{i}] {item.get('chunkType') or 'TEXT'} — Tài liệu: {doc_name} (ID: {item.get('documentId')}) - Trang {item.get('pageNumber')}\nNội dung:\n{item.get('text')}\n---\n"
+            context_str += f"[S{i}] {item.get('chunkType') or 'TEXT'} — Tài liệu: {doc_name} (ID: {item.get('documentId')}) - Trang {item.get('pageNumber')}\n"
+            if item.get("sectionPath"):
+                context_str += "Đề mục nguồn: " + json.dumps(item["sectionPath"], ensure_ascii=False) + "\n"
+            context_str += f"Nội dung:\n{item.get('text')}\n---\n"
         history_str = "\n".join([f"{h.get('sender')}: {h.get('text')}" for h in history[-12:]])
         system_instruction = (
             "Bạn là Trợ lý Học tập AI tích hợp trong hệ thống Mora (Source-Grounded AI Learning Assistant).\n"
@@ -403,6 +406,10 @@ class MultiAgentOrchestrator:
                 " Chỉ đối chiếu thuộc tính được hỏi. Nếu chỉ hỏi tên, trích đúng tên ở từng bảng "
                 "và nêu điểm khác nhau, không liệt kê thêm số liệu ngoài câu hỏi. "
                 "Khi tra cứu một giá trị, xác định đúng giao điểm hàng và cột được hỏi. "
+                "Dùng đề mục nguồn để xác định bảng, kỳ hoặc điều kiện của từng hàng. "
+                "Trích chính hàng chứa giá trị trong đúng bảng. Chỉ ghép đơn vị hoặc ghi chú khi chúng thuộc bảng đó. "
+                "Nếu ô được hỏi trống hoặc ghi không có dữ liệu, giữ trạng thái thiếu dữ kiện dù bảng khác có số. "
+                "Đề mục nguồn là metadata để định vị, chỉ đưa vào quote nếu có trong nội dung nguồn. "
                 "Chỉ đếm số dòng khi người dùng hỏi tổng số dòng. "
                 "Khi cần số liệu, kiểm tra cả tiêu đề cột và ghi chú của dòng. "
                 "Nếu chưa rõ đơn vị của một cột, nêu rõ giới hạn "
@@ -479,8 +486,8 @@ class MultiAgentOrchestrator:
         logger.info(f"[Evaluator Agent] Performing QC using model '{self.evaluator_model}'.")
         cited_ids = {citation["sourceId"] for citation in citations}
         sources = [{"sourceId": f"S{i}", "documentId": src["documentId"], "pageNumber": src["pageNumber"],
-                    "text": src["text"], **({"diagramPosition": src["diagramPosition"]}
-                                           if src.get("diagramPosition") else {})}
+                    "text": src["text"], **{key: src[key] for key in ("sectionPath", "diagramPosition")
+                                            if src.get(key)}}
                    for i, src in enumerate(context, 1)]
         prompt = json.dumps({
             "question": question, "answer": answer, "citations": citations,
@@ -518,6 +525,9 @@ class MultiAgentOrchestrator:
             "Kiểm tra numerical_consistency bằng cách đọc đúng giao điểm hàng, cột, đơn vị và dung sai "
             "từ nguồn gốc và đối chiếu citedTableRows. Kiểm tra riêng các phép tính và chuyển đổi. "
             "Đối chiếu đơn vị từng số với tiêu đề cột và ghi chú dòng kể cả khi so sánh nhiều bảng. "
+            "Dùng sectionPath để xác định bảng chứa hàng được trích. Kiểm tra giá trị, kỳ, điều kiện và đơn vị "
+            "thuộc đúng bảng người dùng hỏi. Tiêu đề đúng ở nguồn khác không xác nhận một giá trị lấy sai bảng. "
+            "Nếu ô nguồn thiếu dữ liệu, bác việc thay bằng giá trị từ bảng hoặc kỳ khác. "
             "Đánh dấu incorrect nếu đơn vị mâu thuẫn với nguồn. Không yêu cầu thêm số liệu ngoài câu hỏi. "
             "Chọn correct nếu đúng, incorrect nếu sai, not_applicable khi không có số liệu cần kiểm tra. "
             "Ghi sai lệch vào numerical_errors. Dùng danh sách rỗng nếu không có lỗi."

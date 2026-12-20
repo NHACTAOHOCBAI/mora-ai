@@ -14,6 +14,26 @@ PASS = dict(is_complete=True, missing_points=[], is_faithful=True, hallucination
 
 
 class EvaluatorScopeTests(unittest.TestCase):
+    def test_table_section_is_bound_to_its_source_in_synthesis_and_qc(self):
+        first = dict(documentId=1, pageNumber=1, sectionPath="Trial A",
+                     chunkType="TABLE", text="| North | 12 |")
+        second = dict(first, pageNumber=2, sectionPath="Trial B", text="| North | 24 |")
+        question = "What is the North value in Trial A?"
+        draft = dict(answer="12", hasSufficientInfo=True,
+                     citations=[dict(sourceId="S1", quote=first["text"])])
+        with (patch.object(chat, "get_client", return_value=Mock()),
+              patch.object(chat, "generate", side_effect=[json.dumps(draft), json.dumps(PASS)]) as generate):
+            agent = chat.MultiAgentOrchestrator()
+            agent.synthesis_agent(question, [first, second], "", [], limitations=[])
+            agent.evaluator_agent("12", [first, second], question=question, citations=draft["citations"])
+        synthesis, evaluation = [call.args[2] for call in generate.call_args_list]
+        self.assertIn('"Trial A"\nNội dung:\n| North | 12 |', synthesis)
+        self.assertIn('"Trial B"\nNội dung:\n| North | 24 |', synthesis)
+        payload = json.loads(evaluation)
+        self.assertEqual(payload["citedSources"][0]["sectionPath"], "Trial A")
+        self.assertEqual(payload["citedSources"][0]["text"], first["text"])
+        self.assertEqual(payload["otherContext"][0]["sectionPath"], "Trial B")
+
     def evaluate(self, question, task, history=None):
         with (
             patch.object(chat, "get_client", return_value=Mock()),

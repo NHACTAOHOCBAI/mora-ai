@@ -122,7 +122,7 @@ def record_eval_sources(sources):
         capture, _ = active
         capture["synthesisAttempts"] += 1
         capture["sources"] = [
-            {"sourceId": f"S{i}", **{key: source[key] for key in ("documentId", "pageNumber", "text", "evidenceTask",
+            {"sourceId": f"S{i}", **{key: source[key] for key in ("documentId", "pageNumber", "text", "evidenceTask", "sectionPath",
                                           "chunkId", "chunkType", "tableContext", "diagramEvidence",
                                           "diagramPosition") if key in source}}
             for i, source in enumerate(sources, 1)
