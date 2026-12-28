@@ -175,8 +175,9 @@ def _match_quote(quote, source):
 def _split_bullet_quote(quote, source):
     """Recover only complete, ordered bullet lines from a single source section."""
     diagram_only = quote.startswith(DIAGRAM_LABEL)
-    parts = quote.removeprefix(DIAGRAM_LABEL).strip().removeprefix("- ").split(" - ")
-    if len(parts) < 2 or not all(part and part[0].isalpha() for part in parts):
+    content = quote.removeprefix(DIAGRAM_LABEL).strip().removeprefix("- ")
+    parts = content.split(" - ")
+    if not all(part and part[0].isalpha() for part in parts):
         return []
 
     prefix = source.get("tableContext", {}).get("prefix") or ""
@@ -188,6 +189,29 @@ def _split_bullet_quote(quote, source):
     if not diagram_only:
         sections.insert(0, (before, ""))
     for text, label in sections:
+        if len(parts) == 1:
+            # A model may omit the list markers between complete adjacent items.
+            # Match the full sequence at a single indentation level, without
+            # treating an omitted line or a change of nesting as a separator.
+            lines = text.splitlines()
+            for start, line in enumerate(lines):
+                marker = re.match(r"^(\s*)- ", line)
+                if not marker or not content.startswith(_normalize(line)[2:] + " "):
+                    continue
+                items = []
+                for item in lines[start:]:
+                    if not item.startswith(marker[0]):
+                        break
+                    value = _normalize(item)[2:]
+                    if not value or not value[0].isalpha():
+                        break
+                    items.append(value)
+                    joined = " ".join(items)
+                    if joined == content and len(items) >= 2:
+                        return [label + value for value in items]
+                    if not content.startswith(joined + " "):
+                        break
+            continue
         lines = (_normalize(line) for line in text.splitlines())
         for part in parts:
             if not any(line == "- " + part for line in lines):

@@ -18,6 +18,10 @@ from app.services.evidence_plan import EvidencePlan, EvidenceTask
 
 
 class EvalTraceTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(chat_service, "_revise_grounded_answer",
+                                       side_effect=lambda agent, question, history, answer, *args: answer))
+
     def test_capture_directory_is_shared_with_runner(self):
         root = Path(__file__).resolve().parents[2]
         expected = root / "eval" / "captures"

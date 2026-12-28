@@ -1,7 +1,9 @@
 import hmac
-from time import perf_counter
+from threading import BoundedSemaphore
+from time import monotonic, perf_counter
 from uuid import uuid4
 
+import anyio
 from fastapi import APIRouter, Header, HTTPException
 from openai import OpenAIError
 from app.schemas.chat import ChatRequest, ChatResponse, ChatSummarizeRequest, ChatSummarizeResponse
@@ -11,9 +13,11 @@ from app.core.config import settings
 from app.core.runtime_config import RuntimeConfigurationError
 from app.core.usage_tracking import collect_usage
 from app.core.chat_logging import ChatLog, active_chat_log
-from app.core.eval_trace import capture_eval
+from app.core.eval_trace import capture_eval, record_eval_result
 
 router = APIRouter()
+# Keep timed-out synchronous work within the same concurrency limit as regular workers.
+_chat_workers = BoundedSemaphore(40)
 
 def _validation_message(error: OpenAIError) -> str:
     status = getattr(error, "status_code", None)
@@ -50,8 +54,25 @@ def validate_runtime_configuration():
             checks.append({"name": name, "valid": False, "message": "Không thể xác minh với OpenAI lúc này."})
     return {"valid": all(check["valid"] for check in checks), "checks": checks}
 
+def _run_chat(request: ChatRequest, authenticated: bool, deadline: float):
+    with capture_eval(request, authenticated), collect_usage() as usage:
+        if not _chat_workers.acquire(blocking=False):
+            raise RuntimeError("Chat workers are busy")
+        try:
+            if monotonic() >= deadline:
+                raise TimeoutError("Chat request deadline exceeded")
+            response = generate_chat_response(request)
+            if monotonic() >= deadline:
+                record_eval_result("error")
+                raise TimeoutError("Chat request deadline exceeded")
+            response.usage = usage
+            return response
+        finally:
+            _chat_workers.release()
+
+
 @router.post("/chat", response_model=ChatResponse)
-def chat_endpoint(request: ChatRequest, x_ai_service_key: str | None = Header(default=None)):
+async def chat_endpoint(request: ChatRequest, x_ai_service_key: str | None = Header(default=None)):
     chat_log = ChatLog(
         str(request.request_id or uuid4()), perf_counter(),
         space_id=request.space_id or request.spaceId,
@@ -64,16 +85,19 @@ def chat_endpoint(request: ChatRequest, x_ai_service_key: str | None = Header(de
         key = (settings.ai_service_internal_key or "").strip()
         authenticated = bool(key and isinstance(x_ai_service_key, str)
                              and hmac.compare_digest(key.encode(), x_ai_service_key.encode()))
-        with capture_eval(request, authenticated), collect_usage() as usage:
-            response = generate_chat_response(request)
-            response.usage = usage
-            return response
+        deadline = monotonic() + settings.chat_request_timeout_seconds
+        with anyio.fail_after(settings.chat_request_timeout_seconds):
+            return await anyio.to_thread.run_sync(
+                _run_chat, request, authenticated, deadline, abandon_on_cancel=True,
+            )
     except Exception as error:
         chat_log.emit(
             "completed", "ERROR", outcome="error", stage=chat_log.stage,
             error_type=type(error).__name__, attempts=chat_log.attempts,
             elapsed_ms=chat_log.elapsed_ms(),
         )
+        if isinstance(error, TimeoutError):
+            raise HTTPException(status_code=504, detail=AI_ERROR) from None
         detail = AI_CONFIGURATION_ERROR if isinstance(error, RuntimeConfigurationError) else AI_ERROR
         raise HTTPException(status_code=503, detail=detail) from None
     finally:

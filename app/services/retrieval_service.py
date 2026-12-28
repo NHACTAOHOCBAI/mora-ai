@@ -1,12 +1,56 @@
+import re
 from typing import List, Dict, Any, Optional
 from loguru import logger
 from openai import OpenAI
 from app.services.openai_service import embed
 from app.core.config import settings
 from app.core.eval_trace import annotate_chunks, annotate_eval, annotate_eval_pages, eval_span
+from app.services.document_context import DIAGRAM_LABEL
 from app.services.vector_service import vector_store
 
 _ranker = None
+_TABLE_CHUNK_ID = re.compile(r"(doc_\d+_p\d+)_tbl_(\d+)")
+_TABLE_UNIT_LINE = re.compile(
+    r"(?:\*\*)?(?:đơn vị(?: đo| tính)?|đvt|units?)(?:\*\*)?\s*[:：]\s*(?:\*\*)?"
+    r"((?:[°µ]?[^\W_]{1,12})(?:[/·^][^\W_]{1,12})*|%)(?:\*\*)?\.?\s*",
+    re.IGNORECASE,
+)
+
+
+def _attach_table_units(space_id, selected):
+    neighbors = {}
+    for chunk in selected:
+        if chunk.get("chunkType") != "TABLE":
+            continue
+        match = _TABLE_CHUNK_ID.fullmatch(chunk["chunkId"])
+        if match and int(match[2]) > 1:
+            neighbors[chunk["chunkId"]] = f"{match[1]}_chk_{int(match[2]) - 1}"
+    if not neighbors:
+        return selected
+    try:
+        payloads = vector_store.read_chunk_payloads(space_id, list(dict.fromkeys(neighbors.values())))
+    except Exception as error:
+        annotate_eval(table_units_error=type(error).__name__)
+        return selected
+
+    result = []
+    for chunk in selected:
+        previous = payloads.get(neighbors.get(chunk["chunkId"]), {})
+        content = previous.get("content", "").strip()
+        match = _TABLE_UNIT_LINE.fullmatch(content) if len(content) <= 64 else None
+        section = chunk.get("sectionPath") or ""
+        # Legacy indexes sometimes treat the parser's image label as a heading.
+        section = section.removesuffix(f" > {DIAGRAM_LABEL}")
+        if (match and previous.get("chunk_type") == "TEXT"
+                and previous.get("document_id") == chunk.get("documentId")
+                and previous.get("page_number") == chunk.get("pageNumber")
+                and (previous.get("section_path") or "") == section):
+            prefix = content + "\n"
+            chunk = {**chunk, "content": prefix + chunk["content"],
+                     "tableContext": {"prefix": prefix, "unit": match[1]}}
+        result.append(chunk)
+    annotate_eval(table_units_attached=sum("tableContext" in chunk for chunk in result))
+    return result
 
 def get_ranker():
     global _ranker
@@ -52,6 +96,35 @@ def rrf_merge(
         merged.append(item)
     return merged
 
+def _combine_ranks(fused, reranked):
+    """Balance the two rankings without comparing scores on different scales."""
+    positions = {item["chunkId"]: rank for rank, item in enumerate(fused, 1)}
+    scores = {
+        item["chunkId"]: 1 / (10 + positions[item["chunkId"]]) + 1 / (10 + rank)
+        for rank, item in enumerate(reranked, 1)
+    }
+    return sorted(reranked, key=lambda item: scores[item["chunkId"]], reverse=True)
+
+
+def _reserve_candidates(selected, ranked, fused, agreement):
+    kept = {item["chunkId"] for item in selected}
+    structured_pages = {
+        (item["documentId"], item["pageNumber"])
+        for item in selected if item.get("chunkType") in {"TABLE", "DIAGRAM"}
+    }
+    # Keep one companion passage available if synthesis cannot answer from a table or figure alone.
+    companion = next((
+        item for item in ranked if item["chunkId"] not in kept and item.get("chunkType") == "TEXT"
+        and (item["documentId"], item["pageNumber"]) in structured_pages
+    ), None)
+    backups = []
+    if companion is not None:
+        backups.append(companion)
+        kept.add(companion["chunkId"])
+    backups.extend(item for item in fused if item["chunkId"] in agreement - kept)
+    return backups[:2]
+
+
 def hybrid_retrieve(
     query: str,
     space_id: int,
@@ -60,6 +133,7 @@ def hybrid_retrieve(
     document_ids: Optional[List[int]] = None,
     *,
     original_question: str = "",
+    reserve: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Quy trình Two-Stage Hybrid Search & Re-ranking:
@@ -148,10 +222,18 @@ def hybrid_retrieve(
         annotate_eval(rerank_fallback="too_few_candidates" if active_ranker else "ranker_unavailable")
 
     with eval_span("context_selection", {"limit": target_top_k}, kind="RETRIEVER"):
+        ranked = _combine_ranks(merged_candidates, ranked)
         selected = ranked[:target_top_k]
         kept = {item["chunkId"] for item in selected}
         decisions = {item["chunkId"]: "rank" if item["chunkId"] in kept else "outside_limit"
                      for item in ranked}
         annotate_chunks(ranked, decisions=decisions)
         annotate_eval_pages(selected)
-        return selected
+        backups = []
+        if reserve is not None:
+            agreement = {hit["chunkId"] for hit in dense_hits} & {hit["chunkId"] for hit in sparse_hits}
+            backups = _reserve_candidates(selected, ranked, merged_candidates, agreement)
+        enriched = _attach_table_units(space_id, selected + backups)
+        if reserve is not None:
+            reserve.extend(enriched[len(selected):])
+        return enriched[:len(selected)]

@@ -15,6 +15,8 @@ def source(page, text, kind="TEXT"):
 
 class CitationTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(chat, "_revise_grounded_answer",
+                                       side_effect=lambda agent, question, history, answer, *args: answer))
         self.sentence = "Gửi lại pkt1 khi hết thời gian."
         self.sources = [
             source(4, "Dùng bộ định thời (timer)."),
@@ -125,6 +127,30 @@ class CitationTests(unittest.TestCase):
                 valid, errors = check_citations([citation], sources)
                 self.assertEqual(valid, [])
                 self.assertIn(errors[0]["reason"], {"quote_not_found", "source_metadata_mismatch"})
+
+    def test_adjacent_bullets_with_omitted_markers(self):
+        first = "Mở van cấp nước."
+        middle = "Kiểm tra áp suất 2 bar."
+        last = "Đóng van xả."
+        body = f"Chuẩn bị\n  - {first}\n  - {middle}\n  - {last}"
+        quote = f"{first} {middle} {last}"
+        for kind, label in (("TEXT", ""), ("DIAGRAM", DIAGRAM_LABEL + " ")):
+            with self.subTest(kind=kind):
+                valid, errors = check_citations([dict(sourceId="S1", quote=label + quote)],
+                                               [source(5, label + "\n" + body, kind)])
+                self.assertEqual(errors, [])
+                self.assertEqual([c["quote"] for c in valid], [label + line for line in (first, middle, last)])
+        for text, fragment in [
+            (body, f"{first} {last}"),
+            (body, f"{last} {middle}"),
+            (body, quote.replace("2 bar", "3 bar")),
+            (body.replace("  - Kiểm", "    - Kiểm"), quote),
+            (body.replace("  - Kiểm", "\n  - Kiểm"), quote),
+        ]:
+            with self.subTest(fragment=fragment):
+                valid, errors = check_citations([dict(sourceId="S1", quote=fragment)], [source(5, text)])
+                self.assertEqual(valid, [])
+                self.assertEqual(errors[0]["reason"], "quote_not_found")
 
     def test_legacy_and_exact_numbers(self):
         table = source(8, "| Vải | 0,53 |", "TABLE")

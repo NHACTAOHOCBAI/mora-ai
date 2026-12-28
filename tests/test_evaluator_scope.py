@@ -13,7 +13,30 @@ PASS = dict(is_complete=True, missing_points=[], is_faithful=True, hallucination
             numerical_consistency="not_applicable", numerical_errors=[], score=1)
 
 
+class EvidenceRevisionTests(unittest.TestCase):
+    def test_revision_keeps_original_on_rejection_or_timeout(self):
+        agent = Mock()
+        original = "The rated current is 10 A."
+        revised = "The rated current is 10 amperes."
+        source = dict(documentId=1, pageNumber=1, text="Rated current: 10 A")
+        citations = [{"sourceId": "S1", "quote": source["text"]}]
+        args = (agent, "What is the rated current?", [], original, [source], citations, {})
+        with patch.object(chat, "generate", return_value=json.dumps({"answer": revised})) as generate:
+            for complete in (True, False):
+                with self.subTest(complete=complete):
+                    agent.evaluator_agent.return_value = chat.EvaluationSchema(**{**PASS, "is_complete": complete})
+                    self.assertEqual(chat._revise_grounded_answer(*args), revised if complete else original)
+                    data = json.loads(generate.call_args.args[2])
+                    self.assertEqual(data["citedSources"][0]["text"], source["text"])
+            agent.evaluator_agent.side_effect = RuntimeError("timeout")
+            self.assertEqual(chat._revise_grounded_answer(*args), original)
+
+
 class EvaluatorScopeTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(chat, "_revise_grounded_answer",
+                                       side_effect=lambda agent, question, history, answer, *args: answer))
+
     def test_table_section_is_bound_to_its_source_in_synthesis_and_qc(self):
         first = dict(documentId=1, pageNumber=1, sectionPath="Trial A",
                      chunkType="TABLE", text="| North | 12 |")

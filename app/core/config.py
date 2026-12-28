@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     pdf_parse_timeout_seconds: float = Field(default=1200, gt=0, allow_inf_nan=False)
     backend_url: str = "http://localhost:8080"
     ai_service_internal_key: Optional[str] = None
+    chat_request_timeout_seconds: float = Field(default=75, gt=0, allow_inf_nan=False)
     chat_page_fetch_timeout: float = 20.0
     chat_log_include_content: bool = False
     eval_space_id: int | None = None

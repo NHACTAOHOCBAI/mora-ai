@@ -182,12 +182,10 @@ def execute_plan(client, model, question, plan, scope, catalog, explicit, search
     pending_subject = None
     if plan.clarification_kind == "subject" and plan.clarification and plan.clarification.strip():
         pending_subject = plan.clarification.strip()[:400]
-        # A calculation or comparison can identify its operands in the selected document.
-        query = _heading_key(question)
-        probe = (scope.mode == "targeted" and scope.first_page is None
-                 and len(catalog) == 1 and len(query.split()) >= 5
-                 and all(t.action == "search" and not t.section for t in plan.tasks)
-                 and re.search(r"\b(so sánh|đối chiếu|khác nhau|phân biệt|tính|compare|calculate|difference)\b", query))
+        # A targeted search can resolve the subject within a single explicitly selected document.
+        probe = (explicit and scope.mode == "targeted" and scope.first_page is None
+                 and len(catalog) == 1 and bool(question.strip())
+                 and all(t.action == "search" and not t.section for t in plan.tasks))
         if not probe:
             annotate_eval(reason="subject_clarification")
             result.notice = pending_subject
@@ -262,11 +260,20 @@ def execute_plan(client, model, question, plan, scope, catalog, explicit, search
                         task_pages = load_pages(task_catalog)
                         matches = _section_pages(task_pages, task.section)
                         if len(matches) > 1:
-                            annotate_eval(reason="ambiguous_section")
-                            result.notice = CHOOSE_SECTION
-                            result.terminal_branch = True
-                            return result
-                        if matches:
+                            # A follow-up search can infer a heading that repeats across pages.
+                            # Do not discard earlier evidence for an otherwise targeted question.
+                            inferred = (round_number == 2 and scope.mode == "targeted"
+                                        and not pending_subject and _heading_key(task.section)
+                                        and _heading_key(task.section) not in _heading_key(question)
+                                        and any(s["documentId"] in task_catalog for s in result.sources))
+                            if not inferred:
+                                annotate_eval(reason="ambiguous_section")
+                                result.notice = CHOOSE_SECTION
+                                result.terminal_branch = True
+                                return result
+                            annotate_eval(reason="ambiguous_inferred_section")
+                            sources = _search_sources(search, task, task_catalog, task_pages)
+                        elif matches:
                             sources, limitation = _read_sources(client, model, task, matches[0], budget)
                         else:
                             annotate_eval(reason="section_heading_not_found")
@@ -352,8 +359,9 @@ def execute_plan(client, model, question, plan, scope, catalog, explicit, search
                         client.with_options(timeout=15.0, max_retries=0), model,
                         json.dumps(payload, ensure_ascii=False),
                         "Lập vòng tìm nguồn cuối cùng. Chỉ thêm việc tìm mới cần thiết để trả lời câu hỏi. "
-                        "Nếu có pendingClarification, kiểm tra xem nguồn có xác định được đối tượng cần tính "
-                        "hoặc so sánh không. Nếu còn mơ hồ, trả clarification_kind=subject và câu hỏi làm rõ. "
+                        "Nếu có pendingClarification, kiểm tra xem nguồn có xác định rõ đối tượng phù hợp "
+                        "với câu hỏi không. Nếu nguồn không xác định được đối tượng hoặc có nhiều đối tượng "
+                        "phù hợp, trả clarification_kind=subject và câu hỏi làm rõ. "
                         "Dùng nguồn đã tìm để xác định tên các mục, phương pháp hoặc khái niệm cần tìm tiếp. "
                         "Khi tra chi tiết bảng, giữ tên bảng trong query và đặt section=null "
                         "trừ khi người dùng yêu cầu giới hạn trong một đề mục cụ thể. "

@@ -289,6 +289,18 @@ class VectorStoreManager:
                     break
         return results
 
+    def read_chunk_payloads(self, space_id: int, chunk_ids: list[str]) -> dict:
+        points, _ = self.client.scroll(
+            collection_name=self.collection_name,
+            scroll_filter=Filter(must=[
+                FieldCondition(key="space_id", match=MatchValue(value=space_id)),
+                FieldCondition(key="chunk_id", match=MatchAny(any=chunk_ids)),
+            ]),
+            limit=len(chunk_ids),
+            with_vectors=False,
+        )
+        return {point.payload["chunk_id"]: point.payload for point in points}
+
     def sample_chunks(self, space_id: int, document_ids: List[int], per_document: int = 8) -> List[Dict[str, Any]]:
         """Lấy mẫu bao phủ từng tài liệu, giới hạn context cho tác vụ tạo bài ôn."""
         if not self.client:

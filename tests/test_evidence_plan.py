@@ -13,15 +13,20 @@ def page(number, text, document_id=1):
 
 
 class EvidencePlanTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(chat_service, "_revise_grounded_answer",
+                                       side_effect=lambda agent, question, history, answer, *args: answer))
+
     def test_subject_probe_needs_evidence_and_preserves_real_ambiguity(self):
-        question = "Hai phương pháp nén dữ liệu khác nhau thế nào?"
+        question = "Thời hạn bảo hành là bao lâu?"
         plan = evidence_plan.EvidencePlan(tasks=[], clarification_kind="subject",
-                                          clarification="Phương pháp nào?")
+                                          clarification="Sản phẩm nào?")
         for hits, reply, notice in (
-            ([], None, "Phương pháp nào?"),
-            ([page(2, "A and B")], '{"tasks":[]}', None),
-            ([page(2, "A B C")], '{"tasks":[],"clarification_kind":"subject","clarification":"Which pair?"}', "Which pair?"),
-            ([page(2, "A")], 'invalid', "Phương pháp nào?"),
+            ([], None, "Sản phẩm nào?"),
+            ([page(2, "Sản phẩm A: bảo hành 12 tháng.")], '{"tasks":[]}', None),
+            ([page(2, "A: 12 tháng. B: 24 tháng.")],
+             '{"tasks":[],"clarification_kind":"subject","clarification":"A hay B?"}', "A hay B?"),
+            ([page(2, "Sản phẩm A")], 'invalid', "Sản phẩm nào?"),
         ):
             search = Mock(return_value=hits)
             with self.subTest(reply=reply), patch.object(evidence_plan, "generate", return_value=reply):
@@ -206,6 +211,29 @@ class EvidencePlanTests(unittest.TestCase):
         self.assertFalse(result.sources)
         self.assertTrue(result.notice)
         search.assert_not_called()
+
+    def test_inferred_repeated_heading_keeps_targeted_search_evidence(self):
+        pages = [page(1, "# Chi phí\nPhí vận chuyển"), page(2, "# Chi phí\nPhí bảo hiểm")]
+        follow_up = {"tasks": [{"action": "read", "query": "Phí bảo hiểm", "section": "Chi phí"}]}
+        plan = evidence_plan.EvidencePlan.model_validate({
+            "tasks": [{"action": "search", "query": "Phí vận chuyển"}], "needs_follow_up": True,
+        })
+        for question, expected_notice in [
+            ("So sánh phí vận chuyển và bảo hiểm", None),
+            ("Đọc mục Chi phí", evidence_plan.CHOOSE_SECTION),
+        ]:
+            with self.subTest(question=question), patch.object(
+                evidence_plan, "generate", return_value=json.dumps(follow_up)
+            ):
+                search = Mock(side_effect=[[pages[0]], [pages[1]]])
+                result = evidence_plan.execute_plan(
+                    Mock(), "model", question, plan, DEFAULT_SCOPE, {1: "Slide 1.pdf"}, True,
+                    search, fetch_pages=lambda ids, first, last: pages,
+                )
+                self.assertEqual(result.notice, expected_notice)
+                self.assertEqual(search.call_count, 1 if expected_notice else 2)
+                if not expected_notice:
+                    self.assertEqual([item["pageNumber"] for item in result.sources], [1, 2])
 
     def test_oversized_scope_is_reported_without_claiming_coverage(self):
         with patch.object(evidence_plan, "generate") as generate:

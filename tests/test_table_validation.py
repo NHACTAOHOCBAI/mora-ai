@@ -22,6 +22,10 @@ PASS = dict(is_complete=True, is_faithful=True, score=1, missing_points=[], nume
 
 
 class TableValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(chat, "_revise_grounded_answer",
+                                       side_effect=lambda agent, question, history, answer, *args: answer))
+
     def test_count_with_explicit_row_and_column_reaches_evaluator(self):
         table = ("| Tên chi tiết | Số lượng | Ghi chú |\n|---|---|---|\n"
                  "| Nắp túi trước | 2 | |\n| Túi trước | 1 | |\n"

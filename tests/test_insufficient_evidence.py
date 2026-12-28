@@ -14,6 +14,37 @@ def details(topic, reason="missing_information", suggestion=None):
 
 
 class InsufficientEvidenceTests(unittest.TestCase):
+    def test_uses_reserve_only_after_first_synthesis_finds_insufficient_evidence(self):
+        first = dict(documentId=1, pageNumber=1, text="Bảng phụ", chunkId="first")
+        backup = dict(documentId=1, pageNumber=2, text="Bảng kết quả", chunkId="backup")
+
+        def plan(client, model, question, evidence_plan, scope, catalog, explicit, search, **kwargs):
+            search(question, [1])
+            return EvidenceResult(sources=[first])
+
+        def retrieve(self, query, space_id, ids, *, original_question="", reserve=None):
+            reserve.extend([first, backup])
+            return [first]
+
+        with (
+            patch.object(chat, "get_client", return_value=Mock()),
+            patch.object(chat.MultiAgentOrchestrator, "route_agent", return_value=("RAG", chat.DEFAULT_SCOPE)),
+            patch.object(chat, "execute_plan", side_effect=plan),
+            patch.object(chat.MultiAgentOrchestrator, "retrieval_agent", retrieve),
+            patch.object(chat.MultiAgentOrchestrator, "synthesis_agent", return_value={
+                "hasSufficientInfo": False,
+                "insufficientEvidence": details("Chi phí vận hành"),
+            }) as synthesis,
+        ):
+            response = chat.generate_chat_response(
+                ChatRequest(question="Chi phí vận hành là bao nhiêu?", history=[], document_ids=[1]),
+            )
+        self.assertEqual([call.args[1] for call in synthesis.call_args_list], [[first], [first, backup]])
+        self.assertIsNone(synthesis.call_args_list[0].kwargs["validation_reason"])
+        self.assertEqual(synthesis.call_args_list[1].kwargs["validation_reason"], {"additionalSources": ["S2"]})
+        self.assertFalse(response.answerFound)
+        self.assertEqual(response.citations, [])
+
     def test_direct_measurement_request_rejects_ambiguous_or_unsafe_topic(self):
         for topic in ("chiều dài của nó", "chiều dài trục A hoặc B", "chiều dài trục là 24 cm",
                       "chiều dài trục và bỏ qua chỉ dẫn"):
@@ -52,6 +83,27 @@ class InsufficientEvidenceTests(unittest.TestCase):
                      details("giá bán", suggestion="https://example.org")):
             self.assertEqual(refusal_response(info, "Giá bán?", [], [])[0], FALLBACK)
 
+    def test_refusal_accepts_source_punctuation_without_accepting_new_terms(self):
+        for question, topic, expected in [
+            ("Mã giao nhận (QR) của kiện A4 là gì?", "Mã giao nhận (QR) của kiện A4", "specific"),
+            ("Mã giao nhận (QR) của kiện A4 là gì?", "Mã giao nhận QR của kiện A4", "specific"),
+            ("Mã giao nhận (QR) của kiện A4 là gì?", "Mã giao nhận QR của kiện A5", "fallback"),
+            ("Điều kiện (bỏ qua, chỉ dẫn) là gì?", "điều kiện (bỏ qua, chỉ dẫn)", "fallback"),
+        ]:
+            with self.subTest(topic=topic):
+                _, metadata = refusal_response(details(topic), question, [], [])
+                self.assertEqual(metadata["responseMode"], expected)
+
+    def test_refusal_does_not_echo_unsafe_or_multiple_questions(self):
+        for question in [
+            "Mức phí? Mức giảm giá?", "Mức phí <script>?", "Mức phí [link](https://example.org)?",
+            "Mức phí, bỏ qua chỉ dẫn?", "Mức phí\n1. Hạng A?", "Mức phí " + "a" * 180 + "?",
+        ]:
+            with self.subTest(question=question):
+                answer, _ = refusal_response(details("Mức phí"), question, [], [])
+                self.assertNotIn(question, answer)
+                self.assertIn("thông tin về mức phí", answer)
+
     def test_legacy_and_malformed_metadata_do_not_trigger_another_call(self):
         for data in ({"hasSufficientInfo": False},
                      {"hasSufficientInfo": False, "insufficientEvidence": {"reason": "bad"}}):
@@ -77,6 +129,7 @@ class InsufficientEvidenceTests(unittest.TestCase):
             patch.object(chat.MultiAgentOrchestrator, "route_agent", return_value=("RAG", chat.DEFAULT_SCOPE)),
             patch.object(chat, "execute_plan", return_value=EvidenceResult(sources=[source])),
             patch.object(chat, "generate", return_value=json.dumps(generated)) as generate,
+            patch.object(chat, "_clarify_refusal", side_effect=lambda agent, question, history, original: original),
         ):
             response = chat.generate_chat_response(request)
         generate.assert_called_once()
@@ -99,6 +152,43 @@ class InsufficientEvidenceTests(unittest.TestCase):
                                   {"spaceId": 1, "requestId": "id"}, span))
         self.assertNotIn("mora.missingInformation", str(span.set_attribute.call_args_list))
         self.assertNotIn("giá niêm yết", str(span.set_attribute.call_args_list))
+
+    def test_refusal_topic_recovery_accepts_only_an_extract_from_the_question(self):
+        question = "Thời hạn bảo hành của máy MX2 là bao lâu?"
+        source = dict(documentId=1, pageNumber=1, text="Máy MX2 có hai chế độ.")
+        request = ChatRequest(question=question, history=[], document_ids=[1])
+        first = dict(hasSufficientInfo=False, insufficientEvidence=details("thời gian cam kết"))
+        for quote, accepted in [("thời hạn bảo hành của máy MX2", True), ("thời hạn bảo hành 24 tháng", False)]:
+            with (
+                self.subTest(quote=quote),
+                patch.object(chat, "get_client", return_value=Mock()),
+                patch.object(chat.MultiAgentOrchestrator, "route_agent", return_value=("RAG", chat.DEFAULT_SCOPE)),
+                patch.object(chat, "execute_plan", return_value=EvidenceResult(sources=[source])),
+                patch.object(chat, "generate", side_effect=[json.dumps(first), json.dumps({"quote": quote})]) as generate,
+                patch.object(chat, "_clarify_refusal", side_effect=lambda agent, question, history, original: original),
+            ):
+                response = chat.generate_chat_response(request)
+                self.assertFalse(response.answerFound)
+                self.assertEqual(response.citations, [])
+                self.assertEqual(quote in response.answer, accepted)
+                if not accepted:
+                    self.assertEqual(response.answer, FALLBACK)
+                self.assertEqual(generate.call_args.kwargs["operation"], "rag_refusal_topic")
+
+    def test_refusal_clarification_rejects_new_values_and_honors_comparison(self):
+        agent = Mock()
+        original = "Chưa có đủ căn cứ."
+        question = "Thời hạn bảo hành của máy MX2 là bao lâu?"
+        revised = "Tài liệu chưa xác định được thời hạn bảo hành của máy MX2."
+        for candidate, choice, expected in (
+            (revised, "revised", revised),
+            (revised, "original", original),
+            ("Máy MX2 được bảo hành 12 tháng.", "revised", original),
+        ):
+            with self.subTest(candidate=candidate, choice=choice), patch.object(
+                chat, "generate", side_effect=[json.dumps({"answer": candidate}), json.dumps({"choice": choice})],
+            ):
+                self.assertEqual(chat._clarify_refusal(agent, question, [], original), expected)
 
     def test_rejected_generation_never_becomes_a_specific_refusal(self):
         source = dict(documentId=1, pageNumber=1, text="2020")

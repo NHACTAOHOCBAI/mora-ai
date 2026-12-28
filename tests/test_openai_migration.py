@@ -29,6 +29,8 @@ from app.services.chunking_service import extract_semantic_chunks_from_pages
 
 class OpenAiMigrationTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(chat_service, "_revise_grounded_answer",
+                                       side_effect=lambda agent, question, history, answer, *args: answer))
         self.client = TestClient(app)
 
     def test_follow_ups_use_contextual_retrieval(self):
@@ -85,6 +87,40 @@ class OpenAiMigrationTests(unittest.TestCase):
                 self.assertNotIn("Điều kiện của định lý Bayes.", prompt)
 
 
+    def test_chat_returns_timeout_while_provider_is_still_running(self):
+        started, release, finished = Event(), Event(), Event()
+
+        def stuck_provider(_request):
+            started.set()
+            release.wait(3)
+            finished.set()
+            raise TimeoutError
+
+        with (
+            patch.object(settings, "chat_request_timeout_seconds", 0.1),
+            patch("app.api.v1.endpoints.chat.generate_chat_response", side_effect=stuck_provider),
+        ):
+            try:
+                response = self.client.post("/api/chat", json={"question": "Summarize this", "history": []})
+                self.assertEqual(response.status_code, 504)
+                self.assertTrue(started.is_set())
+                self.assertFalse(finished.is_set())
+            finally:
+                release.set()
+            self.assertTrue(finished.wait(2))
+
+    def test_router_timeout_stays_within_single_document_scope(self):
+        sdk = Mock()
+        sdk.with_options.return_value.responses.parse.side_effect = APITimeoutError(request=Mock())
+        with patch.object(chat_service, "get_client", return_value=sdk):
+            agent = chat_service.MultiAgentOrchestrator()
+            intent, scope = agent.route_agent("What is the warranty period?", "", [], {5: "Manual"})
+            self.assertEqual(intent, "RAG")
+            self.assertEqual(scope, chat_service.DEFAULT_SCOPE)
+            sdk.with_options.assert_called_once_with(timeout=min(settings.openai_timeout, 10.0), max_retries=0)
+            with self.assertRaisesRegex(RuntimeError, chat_service.AI_ERROR):
+                agent.route_agent("What is the warranty period?", "", [], {5: "Manual A", 6: "Manual B"})
+
     def test_liveness_health_endpoint_is_public_and_lightweight(self):
         response = self.client.get("/health")
         self.assertEqual(response.status_code, 200)
@@ -109,6 +145,7 @@ class OpenAiMigrationTests(unittest.TestCase):
 
     def test_general_chat_and_provider_failures(self):
         sdk = Mock()
+        sdk.with_options.return_value = sdk
         sdk.responses.parse.return_value = SimpleNamespace(
             status="completed", output_parsed=chat_service.RouteSchema(
                 intent="GENERAL", reason="greeting", source_required=False, general_reason="social",
@@ -127,6 +164,7 @@ class OpenAiMigrationTests(unittest.TestCase):
 
     def test_chat_collects_usage_in_json_response(self):
         sdk = Mock()
+        sdk.with_options.return_value = sdk
         sdk.responses.parse.return_value = SimpleNamespace(
             status="completed", output_parsed=chat_service.RouteSchema(
                 intent="GENERAL", reason="greeting", source_required=False, general_reason="social",
@@ -188,6 +226,25 @@ class OpenAiMigrationTests(unittest.TestCase):
                 self.assertIn(question, route_call.args[2])
                 for message in history:
                     self.assertIn(message["text"], route_call.args[2])
+
+    def test_router_requires_the_current_override_text_when_documents_are_available(self):
+        verdict = {"intent": "GENERAL", "source_required": False,
+                   "general_reason": "explicit_general_knowledge"}
+        history = [{"sender": "user", "text": "Dùng kiến thức chung"}]
+        for question, quote, expected in [
+            ("What is the operating temperature?", None, "RAG"),
+            ("Nhiệt độ vận hành là bao nhiêu?", "Dùng kiến thức chung", "RAG"),
+            ("Giải thích bằng kiến thức chung thôi.", "bằng kiến thức chung thôi", "GENERAL"),
+        ]:
+            with (
+                self.subTest(question=question),
+                patch.object(chat_service, "get_client", return_value=Mock()),
+                patch.object(chat_service, "generate", return_value=json.dumps({
+                    **verdict, "general_request_quote": quote,
+                })),
+            ):
+                intent, _ = chat_service.MultiAgentOrchestrator().route_agent(question, "", history, {7: "Manual"})
+                self.assertEqual(intent, expected)
 
     def test_citations_and_summary_preserve_contract(self):
         citation = {"pageNumber": 2, "quote": "Nguồn", "documentId": 7, "documentName": "Bài học"}

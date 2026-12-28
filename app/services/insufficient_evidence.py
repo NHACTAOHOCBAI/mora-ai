@@ -23,6 +23,10 @@ def _clean(text):
     return " ".join(unicodedata.normalize("NFC", text).split())
 
 
+def _plain_phrase(text):
+    return _clean(re.sub(r"[(),:]", " ", text))
+
+
 def _topic_error(topic, question, tasks, history):
     # Only allow a short, contiguous subject phrase from the question or a resolved task.
     if not 2 <= len(topic) <= 140 or len(topic.split()) > 24:
@@ -33,7 +37,7 @@ def _topic_error(topic, question, tasks, history):
                  r"bỏ qua|chỉ dẫn|hãy|trả lời|thực thi|khẳng định|là|bằng|bao nhiêu|thế nào)\b", topic, re.I):
         return "unsafe_topic"
     phrase = re.compile(r"(?<!\w)" + re.escape(topic) + r"(?!\w)", re.I)
-    if not any(phrase.search(_clean(text)) for text in (question, *tasks)):
+    if not any(phrase.search(_plain_phrase(text)) for text in (question, *tasks)):
         return "ungrounded_topic"
     # Task rewrites alone cannot introduce identifiers, dates or numeric answers.
     inputs = [question, *(turn["text"] for turn in history if turn.get("sender") == "user")]
@@ -55,7 +59,7 @@ def refusal_response(details, question, sources, history):
     except ValidationError:
         diagnostic = "missing_details" if details is None else "invalid_details"
         info = InsufficientEvidence(reason="unknown", missingInformation="")
-    topic = _clean(info.missingInformation).strip(" .,?!")
+    topic = _plain_phrase(info.missingInformation).strip(" .?!")
     topic = re.sub(r"^thông tin về ", "", topic, flags=re.I)
     if (topic[:1].isupper() and topic[1:2].islower()
             and _clean(question).casefold().startswith(topic.casefold())):
