@@ -150,8 +150,9 @@ def _find_fragment(text, fragment):
 
 
 def _match_quote(quote, source):
-    raw = source["text"]
-    prefix = source.get("tableContext", {}).get("prefix")
+    table_context = source.get("tableContext", {})
+    raw = source["text"].removesuffix(table_context.get("groupSummary", ""))
+    prefix = table_context.get("prefix")
     if prefix and raw.startswith(prefix):
         # Neighbouring facts are separate excerpts, not contiguous lines in the original.
         for line in prefix.splitlines():
@@ -180,8 +181,10 @@ def _split_bullet_quote(quote, source):
     if not all(part and part[0].isalpha() for part in parts):
         return []
 
-    prefix = source.get("tableContext", {}).get("prefix") or ""
-    raw = source["text"].removeprefix(prefix)
+    table_context = source.get("tableContext", {})
+    raw = source["text"].removeprefix(table_context.get("prefix") or "").removesuffix(
+        table_context.get("groupSummary", "")
+    )
     before, marker, description = raw.partition(DIAGRAM_LABEL)
     if source.get("chunkType") == "DIAGRAM" and not marker:
         before, description = "", raw

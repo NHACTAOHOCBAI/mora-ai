@@ -61,7 +61,7 @@ def _run_chat(request: ChatRequest, authenticated: bool, deadline: float):
         try:
             if monotonic() >= deadline:
                 raise TimeoutError("Chat request deadline exceeded")
-            response = generate_chat_response(request)
+            response = generate_chat_response(request, request_deadline=deadline)
             if monotonic() >= deadline:
                 record_eval_result("error")
                 raise TimeoutError("Chat request deadline exceeded")

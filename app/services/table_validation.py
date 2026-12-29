@@ -16,6 +16,69 @@ def _cells(line):
     return [cell.strip() for cell in line[1:-1].split("|")]
 
 
+def _grouped_rows(lines):
+    group = None
+    for line in lines:
+        cells = _cells(line)
+        if cells[0]:
+            group = None
+            # A numbered row whose remaining cells repeat one label is a
+            # merged heading in the PDF. Blank-number rows belong to it.
+            if len(cells) >= 4 and cells[0].isdigit() and cells[1] and len(set(cells[1:])) == 1:
+                group = cells[1]
+                continue
+        yield cells, group if cells[1] else None
+
+
+def _table_text(source):
+    context = source.get("tableContext", {})
+    return source["text"].removeprefix(context.get("prefix", "")).removesuffix(context.get("groupSummary", ""))
+
+
+def include_table_group_context(question, sources, budget):
+    """Expose unambiguous merged-row structure to generation and QC."""
+    remaining = budget - sum(len(s["text"]) + len(s.get("evidenceTask") or "") + 128 for s in sources)
+    result = []
+    for source in sources:
+        context = source.get("tableContext", {})
+        result.append(source)
+        if source.get("chunkType") != "TABLE" or context.get("groupSummary") or remaining <= 0:
+            continue
+        lines = parse_table(_table_text(source))
+        if not lines:
+            continue
+        headers = _cells(lines[0])
+        if not all(headers) or len(set(map(_norm, headers))) != len(headers):
+            continue
+        query = _norm(question + " " + (source.get("evidenceTask") or ""))
+        terms = set(re.findall(r"\w+", query))
+        grouped_rows = [(cells, group) for cells, group in _grouped_rows(lines[2:]) if group]
+        if not grouped_rows:
+            continue
+        # Keep all children of a relevant group, including short labels that
+        # cannot reliably identify a row without the parent heading.
+        groups = {group for _, group in grouped_rows}
+        relevant = {
+            group for group in groups
+            if _mentions(query, group) or len(terms.intersection(re.findall(r"\w+", _norm(group)))) >= 2
+        }
+        relevant.update(row["groupLabel"] for row in _related_rows(_table_text(source), query)
+                        if row.get("groupLabel"))
+        summaries = []
+        for cells, group in grouped_rows:
+            if group in relevant:
+                values = "; ".join(f"{key}: {value}" for key, value in zip(headers[2:], cells[2:]) if value)
+                if values:
+                    summaries.append(f"- Nhóm {group}, {headers[1]} {cells[1]}: {values}")
+        if summaries:
+            summary = "\n\nÁnh xạ hàng nhóm từ bảng trên (không dùng để trích nguyên văn):\n" + "\n".join(summaries)
+            if len(summary) <= remaining:
+                result[-1] = {**source, "text": source["text"] + summary,
+                              "tableContext": {**context, "groupSummary": summary}}
+                remaining -= len(summary)
+    return result
+
+
 def _mentions(text, name):
     return bool(re.search(r"(?<!\w)" + re.escape(_norm(name)) + r"(?!\w)", text))
 
@@ -48,10 +111,7 @@ def _related_rows(text, query):
         return []
     words = set(re.findall(r"\w+", query))
     rows = []
-    for line in lines[2:]:
-        cells = _cells(line)
-        if len(cells) != len(headers):
-            continue
+    for cells, group_label in _grouped_rows(lines[2:]):
         # Score labels, not numbers that might happen to occur in the question.
         labels = [cell for cell in cells if any(c.isalpha() for c in cell)]
         if not labels:
@@ -61,11 +121,16 @@ def _related_rows(text, query):
             tokens = re.findall(r"\w+", _norm(label))
             return (int(_mentions(query, label)), len(words.intersection(tokens)), len(tokens))
 
-        label = max(labels, key=relevance)
+        label = cells[1] if group_label and cells[1] else max(labels, key=relevance)
         exact, overlap, _ = relevance(label)
+        if group_label and overlap:
+            exact = _mentions(query, label.lstrip("#").strip())
         if overlap < 2 and not (exact and len(label) > 1):
             continue
-        rows.append(((exact, overlap), {"rowLabel": label, "values": dict(zip(headers, cells))}))
+        data = {"rowLabel": label, "values": dict(zip(headers, cells))}
+        if group_label and cells[1]:
+            data["groupLabel"] = group_label
+        rows.append(((exact, overlap), data))
     rows.sort(key=lambda pair: pair[0], reverse=True)
     return [row for _, row in rows]
 
@@ -79,7 +144,7 @@ def prepare_tables(question, sources, budget):
             continue
         query = _norm(question + " " + (src.get("evidenceTask") or ""))
         context = src.get("tableContext", {})
-        text = src["text"].removeprefix(context.get("prefix", ""))
+        text = _table_text(src)
         rows = _related_rows(text, query)
         if not rows:
             continue

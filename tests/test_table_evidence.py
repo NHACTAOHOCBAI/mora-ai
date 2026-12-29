@@ -74,3 +74,25 @@ class TableParsingTests(unittest.TestCase):
             )
         self.assertEqual([item["chunkId"] for item in result], ["a", "b"])
         self.assertEqual([item["chunkId"] for item in reserve], ["c", "d"])
+
+    def test_unit_already_in_table_frees_a_context_slot(self):
+        base = dict(documentId=1, pageNumber=2, sectionPath="Flow")
+        header = dict(base, chunkId="doc_1_p2_chk_4", chunkType="TEXT", content="Units: L/min")
+        table = dict(base, chunkId="doc_1_p2_tbl_5", chunkType="TABLE", content="| Flow |")
+        explanation = dict(base, chunkId="doc_1_p2_chk_6", chunkType="TEXT", content="Measured at full load.")
+        hits = [header, table, explanation]
+        payload = dict(document_id=1, page_number=2, section_path="Flow",
+                       chunk_type="TEXT", content=header["content"])
+        with (patch.object(retrieval.settings, "retrieval_enabled", True),
+              patch.object(retrieval, "embed", return_value=[[0.1]]),
+              patch.object(retrieval.vector_store, "search_dense", return_value=hits),
+              patch.object(retrieval.vector_store, "search_sparse", return_value=hits),
+              patch.object(retrieval.vector_store, "read_chunk_payloads",
+                           return_value={header["chunkId"]: payload}),
+              patch.object(retrieval, "get_ranker", return_value=None)):
+            reserve = []
+            table_source, replacement = retrieval.hybrid_retrieve("Flow", 1, Mock(), top_k=2, reserve=reserve)
+        self.assertEqual(table_source["chunkId"], table["chunkId"])
+        self.assertEqual(table_source["content"], "Units: L/min\n| Flow |")
+        self.assertEqual(replacement, explanation)
+        self.assertEqual(reserve, [])

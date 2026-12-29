@@ -14,6 +14,30 @@ def details(topic, reason="missing_information", suggestion=None):
 
 
 class InsufficientEvidenceTests(unittest.TestCase):
+    def test_transient_synthesis_retry_does_not_use_reserve_or_retry_rate_limit(self):
+        source = dict(documentId=1, pageNumber=1, text="Operating costs", chunkId="primary")
+        request = ChatRequest(question="What is the operating cost?", history=[], document_ids=[1])
+        for status, call_count in ((None, 2), (429, 1)):
+            with self.subTest(status=status):
+                failure = chat.RetryableGenerationError(chat.AI_ERROR)
+                failure.status_code = status
+                with (
+                    patch.object(chat, "get_client", return_value=Mock()),
+                    patch.object(chat.MultiAgentOrchestrator, "route_agent", return_value=("RAG", chat.DEFAULT_SCOPE)),
+                    patch.object(chat, "execute_plan", return_value=EvidenceResult(sources=[source])),
+                    patch.object(chat.MultiAgentOrchestrator, "synthesis_agent", side_effect=[
+                        failure, {"hasSufficientInfo": False},
+                    ]) as synthesis,
+                ):
+                    if status == 429:
+                        with self.assertRaises(RuntimeError):
+                            chat.generate_chat_response(request)
+                    else:
+                        self.assertFalse(chat.generate_chat_response(request).answerFound)
+                self.assertEqual(synthesis.call_count, call_count)
+                self.assertTrue(all(call.args[1] == [source] for call in synthesis.call_args_list))
+                self.assertTrue(all(call.kwargs["validation_reason"] is None for call in synthesis.call_args_list))
+
     def test_uses_reserve_only_after_first_synthesis_finds_insufficient_evidence(self):
         first = dict(documentId=1, pageNumber=1, text="Bảng phụ", chunkId="first")
         backup = dict(documentId=1, pageNumber=2, text="Bảng kết quả", chunkId="backup")

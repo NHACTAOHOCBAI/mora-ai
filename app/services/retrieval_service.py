@@ -17,14 +17,19 @@ _TABLE_UNIT_LINE = re.compile(
 )
 
 
+def _preceding_text_id(chunk_id):
+    match = _TABLE_CHUNK_ID.fullmatch(chunk_id)
+    if match and int(match[2]) > 1:
+        return f"{match[1]}_chk_{int(match[2]) - 1}"
+    return None
+
+
 def _attach_table_units(space_id, selected):
-    neighbors = {}
-    for chunk in selected:
-        if chunk.get("chunkType") != "TABLE":
-            continue
-        match = _TABLE_CHUNK_ID.fullmatch(chunk["chunkId"])
-        if match and int(match[2]) > 1:
-            neighbors[chunk["chunkId"]] = f"{match[1]}_chk_{int(match[2]) - 1}"
+    neighbors = {
+        chunk["chunkId"]: previous
+        for chunk in selected if chunk.get("chunkType") == "TABLE"
+        if (previous := _preceding_text_id(chunk["chunkId"]))
+    }
     if not neighbors:
         return selected
     try:
@@ -223,17 +228,28 @@ def hybrid_retrieve(
 
     with eval_span("context_selection", {"limit": target_top_k}, kind="RETRIEVER"):
         ranked = _combine_ranks(merged_candidates, ranked)
-        selected = ranked[:target_top_k]
+        initial = _attach_table_units(space_id, ranked[:target_top_k])
+        attached = {
+            _preceding_text_id(item["chunkId"]): item["tableContext"]["prefix"].strip()
+            for item in initial if "tableContext" in item
+        }
+        redundant = {
+            item["chunkId"] for item in ranked if item.get("chunkType") == "TEXT"
+            and attached.get(item["chunkId"]) == (item.get("content") or "").strip()
+        }
+        selected = [item for item in initial if item["chunkId"] not in redundant]
+        if len(selected) < len(initial):
+            remaining = [item for item in ranked[target_top_k:] if item["chunkId"] not in redundant]
+            selected.extend(_attach_table_units(space_id, remaining[:len(initial) - len(selected)]))
         kept = {item["chunkId"] for item in selected}
         decisions = {item["chunkId"]: "rank" if item["chunkId"] in kept else "outside_limit"
                      for item in ranked}
+        decisions.update(dict.fromkeys(redundant, "unit_present_in_table"))
         annotate_chunks(ranked, decisions=decisions)
         annotate_eval_pages(selected)
-        backups = []
         if reserve is not None:
             agreement = {hit["chunkId"] for hit in dense_hits} & {hit["chunkId"] for hit in sparse_hits}
-            backups = _reserve_candidates(selected, ranked, merged_candidates, agreement)
-        enriched = _attach_table_units(space_id, selected + backups)
-        if reserve is not None:
-            reserve.extend(enriched[len(selected):])
-        return enriched[:len(selected)]
+            available = [item for item in ranked if item["chunkId"] not in redundant]
+            backups = _reserve_candidates(selected, available, merged_candidates, agreement - redundant)
+            reserve.extend(_attach_table_units(space_id, backups))
+        return selected

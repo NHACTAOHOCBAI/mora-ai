@@ -90,7 +90,7 @@ class OpenAiMigrationTests(unittest.TestCase):
     def test_chat_returns_timeout_while_provider_is_still_running(self):
         started, release, finished = Event(), Event(), Event()
 
-        def stuck_provider(_request):
+        def stuck_provider(_request, *, request_deadline):
             started.set()
             release.wait(3)
             finished.set()

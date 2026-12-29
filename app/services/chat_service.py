@@ -18,7 +18,7 @@ from app.services.document_context import (
 )
 from app.services.evidence_plan import MAX_CONTEXT_CHARS, EvidencePlan, EvidenceTask, execute_plan
 from app.services.insufficient_evidence import FALLBACK, InsufficientEvidence, refusal_response
-from app.services.table_validation import prepare_tables, validate_lookup
+from app.services.table_validation import include_table_group_context, prepare_tables, validate_lookup
 from app.schemas.chat import ChatRequest, ChatResponse, Citation, ChatSummarizeRequest, ChatSummarizeResponse
 
 
@@ -282,6 +282,12 @@ class MultiAgentOrchestrator:
             " Khi câu hỏi nêu vật liệu và số lượng cần tính hoặc chủ đề và tiêu chí so sánh, "
             "hãy tìm trong tài liệu đã chọn trước khi hỏi lại. Giữ truy vấn ngắn, sát từ khóa gốc."
         )
+        if len(catalog) > 1:
+            planning_instructions += (
+                " Khi có nhiều tệp trong phạm vi, chỉ điền documents ở mỗi việc nếu người dùng "
+                "chỉ định tệp cho việc đó. Nếu chưa có chỉ định theo từng vế, để documents rỗng "
+                "để tìm trong phạm vi đã chọn. Thứ tự tệp và thứ tự các vế không xác định tệp chứa đáp án."
+            )
         prompt = (
             f"--- Lịch sử cuộc trò chuyện ---\n{history_str}\n"
             f"--- Tóm tắt lịch sử trước đó ---\n{chat_summary}\n"
@@ -455,7 +461,7 @@ class MultiAgentOrchestrator:
 
     def synthesis_agent(
         self, question: str, context: List[dict], chat_summary: str, history: List[dict], *, limitations: list[str],
-        validation_reason: dict | None = None, tables: dict | None = None,
+        validation_reason: dict | None = None, tables: dict | None = None, timeout: float = 50.0,
     ) -> dict:
         logger.info(f"[Synthesis Agent] Synthesizing answer using model '{self.chat_model}' with {len(context)} chunks.")
         context_str = ""
@@ -549,6 +555,11 @@ class MultiAgentOrchestrator:
                 "Đọc giá trị tại giao điểm. Phân biệt các mã có phần tên trùng nhau. "
                 "Kiểm tra dung sai và đơn vị, không đoán đơn vị. Chỉ trích nguyên văn Markdown gốc."
             )
+            if any("groupLabel" in row for table in tables.values() for row in table.get("rows", ())):
+                system_instruction += (
+                    " groupLabel là nhãn của hàng nhóm chứa hàng được hỏi, không phải giá trị của ô. "
+                    "Khi phải xác định cả nhóm và hàng con để trả lời, dùng nhãn của hai hàng và trích riêng cả hai."
+                )
         system_instruction += (
             " Trước khi trả lời, kiểm tra từng vế được hỏi. "
             "Khi so sánh nhiều đối tượng, xác định từng đối tượng và cùng tiêu chí so sánh, "
@@ -558,6 +569,10 @@ class MultiAgentOrchestrator:
             "nếu nguồn nói rõ và liên quan trực tiếp đến hành động. "
             "Không thêm chi tiết ngoài nguồn. "
             "Mỗi câu chỉ giữ các dữ kiện cần để trả lời yêu cầu hoặc làm rõ điều kiện áp dụng. "
+            "Nếu quy tắc trong nguồn đã đủ để trả lời, bỏ qua ví dụ minh họa. "
+            "Khi đối chiếu, nêu khác biệt được nguồn thể hiện và chỉ bàn về tính tương đương "
+            "nếu người dùng hỏi. Giữ đơn vị ghi trong nguồn; nếu nguồn không xác định đơn vị, "
+            "giữ giá trị gốc và nêu rõ phần đơn vị chưa xác định. "
             "Khi có nhiều giá trị trong bảng hoặc hình, giữ tên hàng, cột, nhãn hình hay đối tượng "
             "cần thiết để nhận biết giá trị đang nói tới. Giữ thuật ngữ và mức độ chắc chắn của nguồn. "
             "Nếu kết luận là kết quả tính, nêu rõ số liệu nguồn và phép tính. "
@@ -599,13 +614,18 @@ class MultiAgentOrchestrator:
         context_str += "\nGhi chú phạm vi: " + json.dumps(limitations, ensure_ascii=False)
         if chat_summary:
             system_instruction += f"\n\n--- TÓM TẮT LỊCH SỬ HỘI THOẠI TRƯỚC ĐÓ ---\n{chat_summary}"
+        system_instruction += (
+            " In the direct answer, identify the event or condition asked about when it changes which result applies. "
+            "For comparisons, pair each result with its own subject. Only state conditions supported by the cited sources. "
+            "Use the user's language and avoid repeating the question."
+        )
         prompt = (
             f"--- NGỮ CẢNH TÀI LIỆU ---\n{context_str}\n"
             f"--- LỊCH SỬ HỘI THOẠI ---\n{history_str}\n"
             f"--- CÂU HỎI MỚI ---\nNgười dùng: {question}\n"
         )
         try:
-            client = self.client.with_options(timeout=50.0, max_retries=0)
+            client = self.client.with_options(timeout=timeout, max_retries=0)
             response = generate(client, self.chat_model, prompt, system_instruction, RAGResponseSchema, operation="rag_generation")
             raw = json.loads(response)
             result = RAGResponseSchema.model_validate(raw).model_dump()
@@ -616,6 +636,8 @@ class MultiAgentOrchestrator:
             return result
         except (json.JSONDecodeError, ValidationError):
             return {}
+        except RetryableGenerationError:
+            raise
         except Exception as error:
             raise _chat_error(error) from None
 
@@ -701,7 +723,7 @@ class MultiAgentOrchestrator:
             raise _chat_error(error) from None
 
 
-def generate_chat_response(request: ChatRequest) -> ChatResponse:
+def generate_chat_response(request: ChatRequest, *, request_deadline: float | None = None) -> ChatResponse:
     chat_log = active_chat_log.get()
     t_start = time.perf_counter()
     started_at = time.monotonic()
@@ -781,6 +803,7 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                     query, space_id, ids, original_question=request.question, reserve=reserve,
                 ),
                 started_at=started_at,
+                request_deadline=request_deadline,
                 fetch_pages=lambda ids, first, last: orchestrator.fetch_pages(request, ids, first, last),
             )
             annotate_eval_pages(planned_evidence.sources)
@@ -798,11 +821,15 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
             insufficient_reason = "scope_needed" if scope_notice else "no_context"
         else:
             with eval_span("table_context", {}):
+                filtered_context = include_table_group_context(request.question, filtered_context, MAX_CONTEXT_CHARS)
                 tables = prepare_tables(request.question, filtered_context, MAX_CONTEXT_CHARS)
                 annotate_eval(table_count=len(tables), tableDetails=tables)
             max_retries = 2
             validation_reason = None
             for attempt in range(max_retries):
+                remaining = float("inf") if request_deadline is None else request_deadline - time.monotonic()
+                if remaining <= 6.0:
+                    raise TimeoutError("Insufficient time for synthesis and evidence verification")
                 attempts_count = attempt + 1
                 if chat_log:
                     chat_log.stage = "synthesis"
@@ -813,10 +840,19 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                 t_synth_start = time.perf_counter()
                 record_eval_sources(filtered_context)
                 with eval_span("synthesis", {"attempt": attempts_count}):
-                    rag_result = orchestrator.synthesis_agent(
-                        request.question, filtered_context, request.chat_summary or "", history,
-                        limitations=planned_evidence.limitations, validation_reason=validation_reason, tables=tables,
-                    )
+                    try:
+                        rag_result = orchestrator.synthesis_agent(
+                            request.question, filtered_context, request.chat_summary or "", history,
+                            limitations=planned_evidence.limitations, validation_reason=validation_reason, tables=tables,
+                            timeout=min(50.0, remaining - 6.0),
+                        )
+                    except RetryableGenerationError as error:
+                        time_left = float("inf") if request_deadline is None else request_deadline - time.monotonic()
+                        if attempt + 1 >= max_retries or time_left <= 6.0 or getattr(error, "status_code", None) == 429:
+                            raise _chat_error(error) from None
+                        t_synthesis_total += time.perf_counter() - t_synth_start
+                        annotate_eval(outcome="provider_retry", error_type=getattr(error, "error_type", None))
+                        continue
                     annotate_eval(outcome="invalid_output" if not rag_result else
                                   ("generated" if rag_result.get("hasSufficientInfo", True) else "insufficient_context"))
                 t_synth = time.perf_counter() - t_synth_start
@@ -852,7 +888,9 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                             validation_reason = {
                                 "additionalSources": [f"S{i}" for i in range(start, start + len(extra))]
                             }
-                            filtered_context = filtered_context + extra
+                            filtered_context = include_table_group_context(
+                                request.question, filtered_context + extra, MAX_CONTEXT_CHARS
+                            )
                             tables = prepare_tables(request.question, filtered_context, MAX_CONTEXT_CHARS)
                             continue
                     break
@@ -913,11 +951,15 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                 # Evaluator Agent kiểm QC câu trả lời
                 report_progress(request.progress_id or request.request_id, "checking")
                 t_eval_start = time.perf_counter()
+                remaining = float("inf") if request_deadline is None else request_deadline - time.monotonic()
+                if remaining <= 1.0:
+                    raise TimeoutError("Insufficient time for evidence verification")
                 with eval_span("evaluator", {"attempt": attempts_count}):
                     evaluation = orchestrator.evaluator_agent(
                         answer, filtered_context, question=request.question, citations=citations, tables=tables,
                         history=history,
                         after_reserve=bool(validation_reason and "additionalSources" in validation_reason),
+                        timeout=min(45.0, remaining - 1.0),
                     )
                     score = evaluation.score if evaluation is not None else None
                     is_faithful = evaluation is not None and evaluation.is_faithful
@@ -949,7 +991,8 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                     qc_status = "passed"
                     logger.info(f"[Orchestrator] QC passed! (Score: {score}, Synthesis: {t_synth:.2f}s, Evaluator: {t_eval:.2f}s)")
                     is_rag_success = True
-                    if not planned_evidence.coverage_limited and time.perf_counter() - t_start < 16:
+                    if (not planned_evidence.coverage_limited and time.perf_counter() - t_start < 16
+                            and (request_deadline is None or request_deadline - time.monotonic() > 9.0)):
                         with eval_span("evidence_revision", {}):
                             revised = _revise_grounded_answer(
                                 orchestrator, request.question, history, answer, filtered_context, citations, tables,
@@ -991,6 +1034,7 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                 elif insufficient_reason in ("insufficient_context", "qc_rejected"):
                     answer, metadata = refusal_response(refusal_details, request.question, filtered_context, history)
                     if (qc_status == "not_run" and refusal_details
+                            and (request_deadline is None or request_deadline - time.monotonic() > 5.0)
                             and metadata.get("topicError") in {"ungrounded_topic", "unsafe_topic", "invalid_topic"}):
                         with eval_span("refusal_topic_recovery", {}):
                             try:
@@ -1011,7 +1055,8 @@ def generate_chat_response(request: ChatRequest) -> ChatResponse:
                                     answer, metadata = candidate, {**details, "topicRecovered": True}
                             except (RuntimeError, ValidationError):
                                 annotate_eval(outcome="unavailable")
-                    if qc_status == "not_run" and refusal_details:
+                    if (qc_status == "not_run" and refusal_details
+                            and (request_deadline is None or request_deadline - time.monotonic() > 9.0)):
                         with eval_span("refusal_clarification", {}):
                             revised = _clarify_refusal(orchestrator, request.question, history, answer)
                             annotate_eval(outcome="revised" if revised != answer else "retained")
