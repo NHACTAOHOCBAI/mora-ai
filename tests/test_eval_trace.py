@@ -23,9 +23,9 @@ class EvalTraceTests(unittest.TestCase):
                                        side_effect=lambda agent, question, history, answer, *args: answer))
 
     def test_capture_directory_is_shared_with_runner(self):
-        root = Path(__file__).resolve().parents[2]
-        expected = root / "eval" / "captures"
-        for directory in ("eval/captures", expected, root / "mora-ai" / "eval" / "captures"):
+        ai_root = Path(__file__).resolve().parents[1]
+        expected = ai_root.parent / "eval" / "captures"
+        for directory in ("eval/captures", expected, ai_root / "eval" / "captures"):
             self.assertEqual(eval_trace.capture_directory(directory), expected)
         with TemporaryDirectory() as custom:
             self.assertEqual(eval_trace.capture_directory(custom), Path(custom).resolve())

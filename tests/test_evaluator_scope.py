@@ -30,6 +30,15 @@ class EvidenceRevisionTests(unittest.TestCase):
                     self.assertEqual(data["citedSources"][0]["text"], source["text"])
             agent.evaluator_agent.side_effect = RuntimeError("timeout")
             self.assertEqual(chat._revise_grounded_answer(*args), original)
+            agent.evaluator_agent.reset_mock()
+            with patch.object(chat.time, "monotonic", side_effect=[10.0, 14.1]):
+                self.assertEqual(chat._revise_grounded_answer(*args), original)
+            agent.evaluator_agent.assert_not_called()
+            agent.evaluator_agent.side_effect = None
+            agent.evaluator_agent.return_value = chat.EvaluationSchema(**PASS)
+            with patch.object(chat.time, "monotonic", side_effect=[10.0, 12.5, 14.1]):
+                self.assertEqual(chat._revise_grounded_answer(*args), original)
+            self.assertEqual(agent.evaluator_agent.call_args.kwargs["timeout"], 1.5)
 
 
 class EvaluatorScopeTests(unittest.TestCase):

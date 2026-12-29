@@ -132,6 +132,7 @@ class EvidenceRevision(BaseModel):
 
 
 def _revise_grounded_answer(orchestrator, question, history, answer, context, citations, tables):
+    deadline = time.monotonic() + 4.0
     cited_ids = {citation["sourceId"] for citation in citations}
     cited_sources = [
         {key: source[key] for key in ("documentId", "pageNumber", "text", "sectionPath", "diagramPosition")
@@ -156,13 +157,15 @@ def _revise_grounded_answer(orchestrator, question, history, answer, context, ci
         if not revised or revised == answer:
             return answer
         outcome, _, _ = validate_lookup(question, revised, context, tables, citations)
-        if outcome == "rejected":
+        remaining = deadline - time.monotonic()
+        if outcome == "rejected" or remaining <= 0:
             return answer
         verdict = orchestrator.evaluator_agent(
             revised, context, question=question, citations=citations, tables=tables,
-            history=history, timeout=4.0,
+            history=history, timeout=remaining,
         )
-        if (verdict and verdict.score >= 0.7 and verdict.is_faithful and verdict.is_complete
+        if (time.monotonic() < deadline and verdict and verdict.score >= 0.7
+                and verdict.is_faithful and verdict.is_complete
                 and not verdict.missing_points and verdict.numerical_consistency != "incorrect"
                 and not verdict.numerical_errors):
             return revised
