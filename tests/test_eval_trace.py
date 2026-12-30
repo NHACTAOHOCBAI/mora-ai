@@ -52,7 +52,7 @@ class EvalTraceTests(unittest.TestCase):
             {"answer": "Interrupt.", "citations": [{"sourceId": "S1", "quote": "private invalid quote"}]},
             {"answer": source["text"], "citations": [{**source, "quote": source["text"]}]},
         ]
-        orchestrator.evaluator_agent.return_value = Mock(score=1, is_complete=True, missing_points=[], numerical_consistency="not_applicable", numerical_errors=[], is_faithful=True)
+        orchestrator.evaluator_agent.return_value = Mock(score=1, is_complete=True, missing_points=[], numerical_consistency="not_applicable", numerical_errors=[], is_faithful=True, hallucinations=[])
         with (
             patch.object(eval_trace.settings, "eval_space_id", 14),
             patch.object(eval_trace.settings, "eval_capture_dir", directory),

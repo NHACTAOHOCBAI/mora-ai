@@ -115,6 +115,15 @@ class EvaluationSchema(BaseModel):
     score: float  # 0.0 to 1.0
 
 
+class GeneratedCitation(BaseModel):
+    sourceId: str
+    quote: str
+
+
+class GeneratedAnswer(RAGResponseSchema):
+    citations: list[GeneratedCitation]
+
+
 class RefusalTopic(BaseModel):
     quote: str
 
@@ -135,8 +144,8 @@ def _revise_grounded_answer(orchestrator, question, history, answer, context, ci
     deadline = time.monotonic() + 4.0
     cited_ids = {citation["sourceId"] for citation in citations}
     cited_sources = [
-        {key: source[key] for key in ("documentId", "pageNumber", "text", "sectionPath", "diagramPosition")
-         if key in source}
+        {"sourceId": f"S{index}", **{key: source[key] for key in
+         ("documentId", "pageNumber", "text", "sectionPath", "diagramPosition") if key in source}}
         for index, source in enumerate(context, 1) if f"S{index}" in cited_ids
     ]
     data = dict(question=question, history=history[-12:], answer=answer, citations=citations,
@@ -149,8 +158,10 @@ def _revise_grounded_answer(orchestrator, question, history, answer, context, ci
             "Preserve every requested fact and all names, qualifiers and units supported by the cited sources. "
             "Read complete table headers and units before interpreting a cited row. Keep calculations explicit "
             "with source inputs and distinguish computed results from quoted data. Avoid repeating the source "
-            "or adding unrelated examples. Avoid independent negative claims that the cited sources do not "
-            "directly establish. Do not add facts or alter source values. Return the original if no edit is warranted.",
+            "or adding unrelated examples. Prefer the supported positive statement when it fully answers "
+            "the question. Remove a redundant contrast, exclusion or example if the preceding statement "
+            "already conveys the requested distinction. Keep explicit exceptions and limitations that "
+            "change the result. Do not add facts or alter source values. Return the original if no edit is warranted.",
             EvidenceRevision, operation="rag_evidence_revision",
         )
         revised = EvidenceRevision.model_validate_json(raw).answer.strip()
@@ -165,7 +176,7 @@ def _revise_grounded_answer(orchestrator, question, history, answer, context, ci
             history=history, timeout=remaining,
         )
         if (time.monotonic() < deadline and verdict and verdict.score >= 0.7
-                and verdict.is_faithful and verdict.is_complete
+                and verdict.is_faithful and not verdict.hallucinations and verdict.is_complete
                 and not verdict.missing_points and verdict.numerical_consistency != "incorrect"
                 and not verdict.numerical_errors):
             return revised
@@ -468,13 +479,21 @@ class MultiAgentOrchestrator:
     ) -> dict:
         logger.info(f"[Synthesis Agent] Synthesizing answer using model '{self.chat_model}' with {len(context)} chunks.")
         context_str = ""
-        for i, item in enumerate(context, 1):
+        numbered_sources = list(enumerate(context, 1))
+        if validation_reason and validation_reason.get("missingPoints"):
+            # Prioritize the QC feedback without renumbering citations from the first draft.
+            mentioned = set(re.findall(r"\bS[1-9]\d*\b", " ".join(validation_reason["missingPoints"])))
+            numbered_sources.sort(key=lambda source: f"S{source[0]}" not in mentioned)
+        for i, item in numbered_sources:
             doc_name = item.get("documentName", f"Tài liệu #{item.get('documentId')}")
             if item.get("evidenceTask"):
                 context_str += f"Mục tiêu tìm căn cứ: {item['evidenceTask']}\n"
             if item.get("diagramPosition"):
                 context_str += f"Vị trí của S{i} theo tọa độ PDF: {item['diagramPosition']}\n"
-            context_str += f"[S{i}] {item.get('chunkType') or 'TEXT'} — Tài liệu: {doc_name} (ID: {item.get('documentId')}) - Trang {item.get('pageNumber')}\n"
+            context_str += (
+                f"[S{i}] {item.get('chunkType') or 'TEXT'} — sourceId=S{i} — "
+                f"Tài liệu: {doc_name} (documentId={item.get('documentId')}) - Trang {item.get('pageNumber')}\n"
+            )
             if item.get("sectionPath"):
                 context_str += "Đề mục nguồn: " + json.dumps(item["sectionPath"], ensure_ascii=False) + "\n"
             context_str += f"Nội dung:\n{item.get('text')}\n---\n"
@@ -503,8 +522,7 @@ class MultiAgentOrchestrator:
             "Với từng vế, chọn sourceId chứa bằng chứng rồi chép nguyên văn một đoạn liên tiếp đủ ý vào quote. "
             "Nếu một vế cần hai đoạn rời, tạo hai mục citations, kể cả khi cùng sourceId. "
             "Giữ nguyên từ ngữ và dấu câu của nguồn. "
-            "Không ghép đoạn, không thêm dấu ba chấm. Để documentName là null. "
-            "Nếu ghi documentId và pageNumber, phải khớp nguồn. "
+            "Không ghép đoạn, không thêm dấu ba chấm. "
             "Khi hỏi về hình, bảng hoặc vị trí cụ thể, ưu tiên chính đối tượng được hỏi. "
             "Chỉ dùng lý thuyết chung để bổ sung. Nếu không xác định được chi tiết trong hình, nêu giới hạn. "
             "Phần [MÔ TẢ SƠ ĐỒ / HÌNH ẢNH] do AI tạo. Nêu rõ khi dựa vào mô tả hình, bỏ nhãn khỏi quote. "
@@ -621,6 +639,9 @@ class MultiAgentOrchestrator:
             " In the direct answer, identify the event or condition asked about when it changes which result applies. "
             "For comparisons, pair each result with its own subject. Only state conditions supported by the cited sources. "
             "Use the user's language and avoid repeating the question."
+            " Distinguish assumptions or scope set by the user from facts stated in a source. "
+            "Use the requested scope in the result and calculation. If the scope needs stating, "
+            "attribute it to the request rather than asserting that the document establishes an exclusion."
         )
         prompt = (
             f"--- NGỮ CẢNH TÀI LIỆU ---\n{context_str}\n"
@@ -629,7 +650,7 @@ class MultiAgentOrchestrator:
         )
         try:
             client = self.client.with_options(timeout=timeout, max_retries=0)
-            response = generate(client, self.chat_model, prompt, system_instruction, RAGResponseSchema, operation="rag_generation")
+            response = generate(client, self.chat_model, prompt, system_instruction, GeneratedAnswer, operation="rag_generation")
             raw = json.loads(response)
             result = RAGResponseSchema.model_validate(raw).model_dump()
             if (not result["hasSufficientInfo"] and result["insufficientEvidence"] is None
@@ -965,7 +986,7 @@ def generate_chat_response(request: ChatRequest, *, request_deadline: float | No
                         timeout=min(45.0, remaining - 1.0),
                     )
                     score = evaluation.score if evaluation is not None else None
-                    is_faithful = evaluation is not None and evaluation.is_faithful
+                    is_faithful = evaluation is not None and evaluation.is_faithful and not evaluation.hallucinations
                     complete = evaluation is not None and evaluation.is_complete and not evaluation.missing_points
                     numeric = evaluation.numerical_consistency if evaluation else None
                     numbers_ok = evaluation is not None and numeric != "incorrect" and not evaluation.numerical_errors
