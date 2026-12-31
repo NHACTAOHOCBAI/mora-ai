@@ -7,7 +7,7 @@ from pydantic import ValidationError
 from app.schemas.chat import ChatRequest
 from app.services import chat_service as chat
 from app.services.evidence_plan import EvidenceResult
-from app.services.table_validation import include_table_group_context, prepare_tables, validate_lookup
+from app.services.table_validation import prepare_tables, validate_lookup
 
 
 TABLE = """| Bộ phận | XL | 2XL | L | Dung sai | ĐVT |
@@ -22,49 +22,6 @@ PASS = dict(is_complete=True, is_faithful=True, score=1, missing_points=[], nume
 
 
 class TableValidationTests(unittest.TestCase):
-    def test_explicit_row_priority_preserves_original_sources_and_ties(self):
-        note = dict(chunkType="TEXT", text="Pump specifications")
-        table = dict(chunkType="TABLE", pageNumber=3, text="| Part | Flow |\n|---|---|\n| Main pump | 15 |")
-        other = dict(table, pageNumber=5, text=table["text"].replace("15", "18"))
-        sources = [note, table, other]
-        ordered = chat.prioritize_named_rows("How much flow for the main pump?", sources)
-        self.assertEqual(ordered, [table, other, note])
-        self.assertIs(ordered[0], table)
-        self.assertIs(sources[0], note)
-        for query in ("Pump cost?", "Main pumpstation?", "Which part has flow 15?"):
-            self.assertEqual(chat.prioritize_named_rows(query, sources), sources)
-
-    def setUp(self):
-        self.enterContext(patch.object(chat, "_revise_grounded_answer",
-                                       side_effect=lambda agent, question, history, answer, *args: answer))
-
-    def test_merged_group_label_follows_subrow_without_rewriting_quotes(self):
-        table = ("| STT | Phiên bản | ĐVT | Mức |\n|---|---|---|---|\n"
-                 "| 1 | Cảm biến | Cảm biến | Cảm biến |\n"
-                 "| | #Ngoài trời | W | 12 |\n"
-                 "| 2 | Bộ điều khiển | W | 8 |")
-        source = dict(SOURCE, text=table)
-        grouped = prepare_tables("Mức của cảm biến ngoài trời là bao nhiêu?", [source], 48000)
-        row, = grouped["S1"]["rows"]
-        self.assertEqual(row["groupLabel"], "Cảm biến")
-        self.assertEqual(row["values"]["Mức"], "12")
-        ungrouped = prepare_tables("Mức của bộ điều khiển là bao nhiêu?", [source], 48000)
-        row, = ungrouped["S1"]["rows"]
-        self.assertNotIn("groupLabel", row)
-        question = "Mức của cảm biến ngoài trời là bao nhiêu?"
-        expanded = include_table_group_context(question, [source], 48000)
-        self.assertIn("Nhóm Cảm biến, Phiên bản #Ngoài trời: ĐVT: W; Mức: 12", expanded[0]["text"])
-        self.assertEqual(include_table_group_context(question, expanded, 48000), expanded)
-        self.assertEqual(include_table_group_context(question, [source], len(table) + 128), [source])
-        self.assertEqual(include_table_group_context("Mức của bộ điều khiển?", [source], 48000), [source])
-        self.assertEqual(prepare_tables("Mức của cảm biến ngoài trời là bao nhiêu?", expanded, 48000), grouped)
-        verified, rejected = chat.check_citations([
-            dict(CITATION, quote=table.splitlines()[3]),
-            dict(CITATION, quote="Nhóm Cảm biến, Phiên bản #Ngoài trời: ĐVT: W; Mức: 12"),
-        ], expanded)
-        self.assertEqual(verified[0]["quote"], table.splitlines()[3])
-        self.assertEqual(rejected[0]["reason"], "quote_not_found")
-
     def test_count_with_explicit_row_and_column_reaches_evaluator(self):
         table = ("| Tên chi tiết | Số lượng | Ghi chú |\n|---|---|---|\n"
                  "| Nắp túi trước | 2 | |\n| Túi trước | 1 | |\n"

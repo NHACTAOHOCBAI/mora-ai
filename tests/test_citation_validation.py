@@ -15,8 +15,6 @@ def source(page, text, kind="TEXT"):
 
 class CitationTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.object(chat, "_revise_grounded_answer",
-                                       side_effect=lambda agent, question, history, answer, *args: answer))
         self.sentence = "Gửi lại pkt1 khi hết thời gian."
         self.sources = [
             source(4, "Dùng bộ định thời (timer)."),

@@ -13,26 +13,6 @@ def page(number, text, document_id=1):
 
 
 class EvidencePlanTests(unittest.TestCase):
-    def setUp(self):
-        self.enterContext(patch.object(chat_service, "_revise_grounded_answer",
-                                       side_effect=lambda agent, question, history, answer, *args: answer))
-
-    def test_request_deadline_reserves_time_for_response_and_keeps_prior_evidence(self):
-        plan = evidence_plan.EvidencePlan(tasks=[
-            evidence_plan.EvidenceTask(action="search", query="Shipping cost"),
-            evidence_plan.EvidenceTask(action="search", query="Shipping time"),
-        ])
-        search = Mock(return_value=[page(1, "Shipping costs 10 USD.")])
-        with patch.object(evidence_plan.time, "monotonic", side_effect=[105.0, 111.0]):
-            result = evidence_plan.execute_plan(
-                Mock(), "model", "Compare shipping cost and time", plan, DEFAULT_SCOPE, {1: "Guide.pdf"},
-                True, search, fetch_pages=Mock(), started_at=100.0, request_deadline=150.0,
-            )
-        self.assertEqual(search.call_count, 1)
-        self.assertEqual([source["pageNumber"] for source in result.sources], [1])
-        self.assertTrue(result.coverage_limited)
-        self.assertTrue(result.limitations)
-
     def test_subject_probe_needs_evidence_and_preserves_real_ambiguity(self):
         question = "Thời hạn bảo hành là bao lâu?"
         plan = evidence_plan.EvidencePlan(tasks=[], clarification_kind="subject",

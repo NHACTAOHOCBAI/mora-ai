@@ -18,14 +18,10 @@ from app.services.evidence_plan import EvidencePlan, EvidenceTask
 
 
 class EvalTraceTests(unittest.TestCase):
-    def setUp(self):
-        self.enterContext(patch.object(chat_service, "_revise_grounded_answer",
-                                       side_effect=lambda agent, question, history, answer, *args: answer))
-
     def test_capture_directory_is_shared_with_runner(self):
-        ai_root = Path(__file__).resolve().parents[1]
-        expected = ai_root.parent / "eval" / "captures"
-        for directory in ("eval/captures", expected, ai_root / "eval" / "captures"):
+        root = Path(__file__).resolve().parents[2]
+        expected = root / "eval" / "captures"
+        for directory in ("eval/captures", expected, root / "mora-ai" / "eval" / "captures"):
             self.assertEqual(eval_trace.capture_directory(directory), expected)
         with TemporaryDirectory() as custom:
             self.assertEqual(eval_trace.capture_directory(custom), Path(custom).resolve())
@@ -52,7 +48,7 @@ class EvalTraceTests(unittest.TestCase):
             {"answer": "Interrupt.", "citations": [{"sourceId": "S1", "quote": "private invalid quote"}]},
             {"answer": source["text"], "citations": [{**source, "quote": source["text"]}]},
         ]
-        orchestrator.evaluator_agent.return_value = Mock(score=1, is_complete=True, missing_points=[], numerical_consistency="not_applicable", numerical_errors=[], is_faithful=True, hallucinations=[])
+        orchestrator.evaluator_agent.return_value = Mock(score=1, is_complete=True, missing_points=[], numerical_consistency="not_applicable", numerical_errors=[], is_faithful=True)
         with (
             patch.object(eval_trace.settings, "eval_space_id", 14),
             patch.object(eval_trace.settings, "eval_capture_dir", directory),

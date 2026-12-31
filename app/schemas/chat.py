@@ -1,9 +1,6 @@
 from uuid import UUID
-from pydantic import AfterValidator, BaseModel, Field
-from typing import Annotated, List, Optional
-
-# PostgreSQL text cannot store NUL. Keep adjacent tokens separate.
-ChatText = Annotated[str, AfterValidator(lambda text: text.replace("\x00", " "))]
+from pydantic import BaseModel, Field
+from typing import List, Optional
 
 class ChatHistoryItem(BaseModel):
     sender: str  # "user" or "assistant"
@@ -34,7 +31,7 @@ class Citation(BaseModel):
 
 class ChatResponse(BaseModel):
     answerFound: bool
-    answer: ChatText
+    answer: str
     citations: List[Citation]
     usage: List[dict] = []
 
@@ -43,5 +40,5 @@ class ChatSummarizeRequest(BaseModel):
     previous_summary: Optional[str] = None
 
 class ChatSummarizeResponse(BaseModel):
-    summary: ChatText
+    summary: str
     usage: List[dict] = []

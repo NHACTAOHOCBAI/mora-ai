@@ -25,7 +25,6 @@ MAX_CONTEXT_CHARS = 48_000
 MAX_GROUP_EXCERPTS = 12
 RETRIEVAL_SECONDS = 390
 GROUP_TIMEOUT_SECONDS = 25
-RESPONSE_RESERVE_SECONDS = 25
 HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)\s*#*\s*$")
 CHOOSE_SECTION = "Bạn cho mình biết tên mục hoặc khoảng trang cần đọc nhé."
 
@@ -178,7 +177,7 @@ def _read_sources(client, model, task, pages, budget):
 
 
 def execute_plan(client, model, question, plan, scope, catalog, explicit, search, *, fetch_pages,
-                 started_at=None, request_deadline=None):
+                 started_at=None):
     result = EvidenceResult()
     pending_subject = None
     if plan.clarification_kind == "subject" and plan.clarification and plan.clarification.strip():
@@ -220,10 +219,7 @@ def execute_plan(client, model, question, plan, scope, catalog, explicit, search
             annotate_eval_pages(fetched[key])
             return fetched[key]
 
-    read_deadline = (started_at if started_at is not None else time.monotonic()) + RETRIEVAL_SECONDS
-    if request_deadline is not None:
-        read_deadline = min(read_deadline, request_deadline - RESPONSE_RESERVE_SECONDS)
-    budget = ReadBudget(read_deadline)
+    budget = ReadBudget((started_at if started_at is not None else time.monotonic()) + RETRIEVAL_SECONDS)
     seen = set()
     kept_chunks = {}
     hit_read_limit = False

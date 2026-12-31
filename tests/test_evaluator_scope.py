@@ -13,63 +13,7 @@ PASS = dict(is_complete=True, missing_points=[], is_faithful=True, hallucination
             numerical_consistency="not_applicable", numerical_errors=[], score=1)
 
 
-class EvidenceRevisionTests(unittest.TestCase):
-    def test_revision_keeps_original_on_rejection_or_timeout(self):
-        agent = Mock()
-        original = "The rated current is 10 A."
-        revised = "The rated current is 10 amperes."
-        source = dict(documentId=1, pageNumber=1, text="Rated current: 10 A")
-        citations = [{"sourceId": "S2", "quote": source["text"]}]
-        context = [dict(documentId=1, pageNumber=3, text="Introduction"), source]
-        args = (agent, "What is the rated current?", [], original, context, citations, {})
-        with patch.object(chat, "generate", return_value=json.dumps({"answer": revised})) as generate:
-            for complete in (True, False):
-                with self.subTest(complete=complete):
-                    agent.evaluator_agent.return_value = chat.EvaluationSchema(**{**PASS, "is_complete": complete})
-                    self.assertEqual(chat._revise_grounded_answer(*args), revised if complete else original)
-                    data = json.loads(generate.call_args.args[2])
-                    self.assertEqual([s["sourceId"] for s in data["citedSources"]], ["S2"])
-                    self.assertEqual(data["citedSources"][0]["text"], source["text"])
-            agent.evaluator_agent.return_value = chat.EvaluationSchema(**{**PASS, "hallucinations": ["Unsupported unit conversion"]})
-            self.assertEqual(chat._revise_grounded_answer(*args), original)
-            agent.evaluator_agent.side_effect = RuntimeError("timeout")
-            self.assertEqual(chat._revise_grounded_answer(*args), original)
-            agent.evaluator_agent.reset_mock()
-            with patch.object(chat.time, "monotonic", side_effect=[10.0, 14.1]):
-                self.assertEqual(chat._revise_grounded_answer(*args), original)
-            agent.evaluator_agent.assert_not_called()
-            agent.evaluator_agent.side_effect = None
-            agent.evaluator_agent.return_value = chat.EvaluationSchema(**PASS)
-            with patch.object(chat.time, "monotonic", side_effect=[10.0, 12.5, 14.1]):
-                self.assertEqual(chat._revise_grounded_answer(*args), original)
-            self.assertEqual(agent.evaluator_agent.call_args.kwargs["timeout"], 1.5)
-
-
 class EvaluatorScopeTests(unittest.TestCase):
-    def test_qc_retry_uses_remaining_time_and_respects_rate_limits(self):
-        with patch.object(chat, "get_client", return_value=Mock()):
-            agent = chat.MultiAgentOrchestrator()
-        for status, budget, calls in [(None, 10, 2), (429, 10, 1), (None, 4, 1)]:
-            failure = chat.RetryableGenerationError("temporary failure")
-            failure.status_code = status
-            with (self.subTest(status=status, budget=budget),
-                  patch.object(chat.time, "monotonic", side_effect=[10, 12]),
-                  patch.object(chat, "generate", side_effect=[failure, json.dumps(PASS)]) as generate):
-                args = dict(question=QUESTION, citations=[dict(sourceId="S1")], timeout=budget)
-                if calls == 2:
-                    verdict = agent.evaluator_agent("Example", [SOURCE], **args)
-                    self.assertTrue(verdict.is_faithful)
-                    agent.client.with_options.assert_called_with(timeout=8, max_retries=0)
-                    self.assertEqual(generate.call_args_list[0].args[1:], generate.call_args_list[1].args[1:])
-                else:
-                    with self.assertRaises(RuntimeError):
-                        agent.evaluator_agent("Example", [SOURCE], **args)
-                self.assertEqual(generate.call_count, calls)
-
-    def setUp(self):
-        self.enterContext(patch.object(chat, "_revise_grounded_answer",
-                                       side_effect=lambda agent, question, history, answer, *args: answer))
-
     def test_table_section_is_bound_to_its_source_in_synthesis_and_qc(self):
         first = dict(documentId=1, pageNumber=1, sectionPath="Trial A",
                      chunkType="TABLE", text="| North | 12 |")
@@ -100,20 +44,6 @@ class EvaluatorScopeTests(unittest.TestCase):
                 citations=[dict(sourceId="S1")], history=history,
             )
         return json.loads(generate.call_args.args[2])
-
-    def test_retry_prioritizes_missing_evidence_and_keeps_source_ids(self):
-        sources = [dict(SOURCE, pageNumber=i, text=f"Passage {i}") for i in range(1, 4)]
-        draft = dict(answer="Example", hasSufficientInfo=True, citations=[])
-        with (patch.object(chat, "get_client", return_value=Mock()),
-              patch.object(chat, "generate", return_value=json.dumps(draft)) as generate):
-            agent = chat.MultiAgentOrchestrator()
-            for feedback, order in [(None, [1, 2, 3]), ({"missingPoints": ["Review S3 and S99."]}, [3, 1, 2])]:
-                agent.synthesis_agent("Example?", sources, "", [], limitations=[], validation_reason=feedback)
-                prompt = generate.call_args.args[2]
-                positions = [prompt.index(f"[S{i}] TEXT — sourceId=S{i} ") for i in order]
-                self.assertEqual(positions, sorted(positions))
-                for i in order:
-                    self.assertIn(f"Passage {i}", prompt.split(f"[S{i}]", 1)[1].split("---", 1)[0])
 
     def test_planner_expansion_cannot_change_qc_input(self):
         original = self.evaluate(QUESTION, "Tìm cơ chế định thời")
