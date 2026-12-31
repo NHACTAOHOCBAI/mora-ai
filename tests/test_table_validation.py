@@ -22,6 +22,18 @@ PASS = dict(is_complete=True, is_faithful=True, score=1, missing_points=[], nume
 
 
 class TableValidationTests(unittest.TestCase):
+    def test_explicit_row_priority_preserves_original_sources_and_ties(self):
+        note = dict(chunkType="TEXT", text="Pump specifications")
+        table = dict(chunkType="TABLE", pageNumber=3, text="| Part | Flow |\n|---|---|\n| Main pump | 15 |")
+        other = dict(table, pageNumber=5, text=table["text"].replace("15", "18"))
+        sources = [note, table, other]
+        ordered = chat.prioritize_named_rows("How much flow for the main pump?", sources)
+        self.assertEqual(ordered, [table, other, note])
+        self.assertIs(ordered[0], table)
+        self.assertIs(sources[0], note)
+        for query in ("Pump cost?", "Main pumpstation?", "Which part has flow 15?"):
+            self.assertEqual(chat.prioritize_named_rows(query, sources), sources)
+
     def setUp(self):
         self.enterContext(patch.object(chat, "_revise_grounded_answer",
                                        side_effect=lambda agent, question, history, answer, *args: answer))

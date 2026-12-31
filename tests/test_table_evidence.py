@@ -5,6 +5,110 @@ from app.services import retrieval_service as retrieval
 
 
 class TableParsingTests(unittest.TestCase):
+    def test_nested_markdown_table_requires_unique_caption_and_rows(self):
+        lead = dict(documentId=3, chunkId="a", content="Table 13 is discussed below.")
+        tail = dict(lead, chunkId="b", content="See appendix.")
+        block = dict(lead, chunkId="c", chunkType="DIAGRAM",
+                     content="Chart\n**Table 13.** Costs\n\n|Item|Cost|\n|---|---:|\n|Rice|20|")
+        promote = retrieval._promote_captioned_tables
+        hits = [lead, tail, block]
+        self.assertEqual(promote("Table 13", hits, 2), [lead, block, tail])
+        self.assertEqual(promote("Table 1", hits, 2), hits)
+        for extra in (dict(block, chunkId="d"), dict(block, documentId=4, chunkId="e")):
+            self.assertEqual(promote("Table 13", hits + [extra], 2), hits + [extra])
+        for text in ("Bảng 8\nMô tả", "Bảng 8\nA|B\n---|---", "Bảng 8\nA|B\n---|---\na|b|c"):
+            items = [lead, tail, dict(block, content=text)]
+            self.assertEqual(promote("Bảng 8", items, 2), items)
+        items = [lead, tail, dict(block, content="Bảng 8\nA|B\n---|---\na|b")]
+        self.assertEqual(promote("Bảng 8", items, 2)[1], items[2])
+
+    def test_caption_link_respects_section_page_and_whole_identifier(self):
+        table = dict(chunkId="doc_7_p2_tbl_14", documentId=7, pageNumber=2,
+                     sectionPath="Energy", chunkType="TABLE")
+        title = dict(table, chunkId="doc_7_p2_chk_15", chunkType="TEXT", content="**Table 12.3** Losses")
+        lead = dict(title, chunkId="doc_7_p2_chk_11", content="Introduction")
+        hits = [lead, title, table]
+        promote = retrieval._promote_captioned_tables
+        self.assertEqual(promote("See table 12.3", hits, 2), [title, table, lead])
+        self.assertEqual(promote("Table 12", hits, 2), hits)
+        self.assertEqual(promote("Table 12.3", hits, 1), hits)
+        self.assertEqual(promote("Table 12.3", [title, lead, table], 2), [title, table, lead])
+        for patch_data in (dict(pageNumber=3), dict(documentId=8), dict(sectionPath="Other"),
+                           dict(chunkId="doc_7_p2_chk_16"), dict(content="As shown in Table 12.3")):
+            items = [lead, dict(title, **patch_data), table]
+            self.assertEqual(promote("Table 12.3", items, 2), items)
+        vi = dict(title, content="## Bảng 8a. Sản lượng")
+        self.assertEqual(promote("Xem bảng 8a", [vi, lead, table], 2), [vi, table, lead])
+        self.assertEqual(promote("Bảng 8", [vi, lead, table], 2), [vi, lead, table])
+        heading = dict(title, content="Monthly bulletin")
+        split = dict(title, chunkId="doc_7_p2_chk_16")
+        self.assertEqual(promote("Table 12.3", [lead, split, table, heading], 2),
+                         [split, table, lead, heading])
+        for boundary in (dict(heading, content="Table 2"), dict(heading, sectionPath="Electricity"),
+                         dict(heading, chunkType="DIAGRAM")):
+            hits = [lead, split, table, boundary]
+            self.assertEqual(promote("Table 12.3", hits, 2), hits)
+
+    def test_repeated_text_keeps_provenance_and_distinct_values(self):
+        first = dict(documentId=1, pageNumber=1, chunkType="TEXT", content="Asset: A 12")
+        repeat = dict(first, pageNumber=2, content="Asset:A  12\n")
+        unique = [dict(first, documentId=2), dict(first, content="Asset: A12"),
+                  dict(first, content="Asset: A 13"), dict(first, chunkType="TABLE"),
+                  dict(first, chunkType="DIAGRAM")]
+        ranked = [first, repeat, *unique]
+        self.assertEqual(retrieval._defer_repeated_text(ranked, 5), [first, *unique, repeat])
+        self.assertIs(ranked[1], repeat)
+
+    def test_repeated_text_keeps_the_copy_beside_selected_evidence(self):
+        first = dict(documentId=1, pageNumber=1, chunkType="TEXT", content="Series: 45", chunkId="a")
+        repeat = dict(first, pageNumber=3, chunkId="b", sectionPath="Output")
+        for kind in ("TABLE", "DIAGRAM"):
+            evidence = dict(documentId=1, pageNumber=3, chunkType=kind, chunkId="c")
+            ranked = [first, evidence, repeat]
+            result = retrieval._defer_repeated_text(ranked, 2)
+            self.assertEqual(result, [repeat, evidence, first])
+            self.assertIs(result[0], repeat)
+            self.assertEqual(retrieval._defer_repeated_text(ranked, 1), ranked)
+            evidence["documentId"] = 2
+            self.assertEqual(retrieval._defer_repeated_text(ranked, 2), ranked)
+
+    def test_embedding_timeout_uses_only_authorized_sparse_candidates(self):
+        hit = dict(chunkId="pump", documentId=1, pageNumber=3, content="flow", chunkType="TEXT", score=1.0)
+        timeout = retrieval.APITimeoutError(request=Mock())
+        with (patch.object(retrieval, "embed", side_effect=timeout) as embed,
+              patch.object(retrieval.vector_store, "search_dense") as dense,
+              patch.object(retrieval.vector_store, "search_sparse") as sparse,
+              patch.object(retrieval, "get_ranker", return_value=None)):
+            sparse.return_value = [hit]
+            result = retrieval.hybrid_retrieve("flow", 7, None, document_ids=[1])
+            self.assertEqual([item["chunkId"] for item in result], ["pump"])
+            self.assertEqual(sparse.call_args.kwargs["document_ids"], [1])
+            dense.assert_not_called()
+            for hits in ([], [dict(hit, documentId=2)]):
+                sparse.return_value = hits
+                with self.assertRaises(retrieval.APITimeoutError):
+                    retrieval.hybrid_retrieve("flow", 7, None, document_ids=[1])
+            sparse.reset_mock()
+            embed.side_effect = RuntimeError("invalid configuration")
+            with self.assertRaisesRegex(RuntimeError, "invalid configuration"):
+                retrieval.hybrid_retrieve("flow", 7, None, document_ids=[1])
+            sparse.assert_not_called()
+
+    def test_lexical_search_and_reranker_keep_standalone_wording_but_dense_uses_task(self):
+        hits = [dict(chunkId=k, documentId=1, pageNumber=i, content=k, chunkType="TEXT",
+                     score=1.0) for i, k in enumerate(("pressure", "flow"), 1)]
+        with (patch.object(retrieval, "embed", return_value=[[1]]) as embed,
+              patch.object(retrieval.vector_store, "search_sparse", return_value=hits) as sparse,
+              patch.object(retrieval.vector_store, "search_dense", return_value=hits),
+              patch.object(retrieval, "get_ranker") as ranker):
+            ranker.return_value.rerank.return_value = [dict(meta=h, score=1.0) for h in hits]
+            for original in ("Which pump has the lower pressure?", ""):
+                retrieval.hybrid_retrieve("pump pressure", 1, None, original_question=original)
+                self.assertEqual(embed.call_args.args[1], ["pump pressure"])
+                self.assertEqual(sparse.call_args.kwargs["query"], original or "pump pressure")
+                request = ranker.return_value.rerank.call_args.args[0]
+                self.assertEqual(request.query, original or "pump pressure")
+
     def test_combines_retrieval_and_rerank_positions(self):
         a, b, c, d = ({"chunkId": name} for name in "abcd")
         self.assertEqual(retrieval._combine_ranks([a, b, c, d], [c, a, d, b]), [a, c, b, d])

@@ -34,7 +34,7 @@ app/
 
 ## Kiến trúc chatbot
 
-AI Service triển khai chatbot theo mô hình điều phối nhiều agent. Backend truyền câu hỏi, lịch sử, bản tóm tắt, không gian, document được chọn; service trả về answer, citation, câu hỏi đã cô đọng và metadata prompt. API key được quản lý duy nhất tại AI Service bằng biến môi trường.
+AI Service triển khai chatbot theo mô hình điều phối nhiều agent. Backend truyền câu hỏi, lịch sử, bản tóm tắt, không gian, document được chọn; service trả về `answerFound`, `answer` và `citations`. Backend cung cấp API key và model qua cấu hình runtime do Admin quản lý.
 
 ```mermaid
 sequenceDiagram
@@ -60,11 +60,11 @@ sequenceDiagram
     AI->>AI: RRF fusion và FlashRank rerank
     AI->>G: Synthesis theo context
     AI->>E: Kiểm định faithfulness
-    E-->>AI: Pass hoặc retry/fallback
+    E-->>AI: Đủ căn cứ, cần sửa hoặc thiếu bằng chứng
   else GENERAL
     AI->>G: General chat
   end
-  AI-->>BE: Answer, citations, condensed question
+  AI-->>BE: answerFound, answer, citations
   BE-->>WS: Broadcast AI_RESPONSE
   WS-->>FE: Hiển thị kết quả và nguồn
 ```
@@ -73,29 +73,29 @@ sequenceDiagram
 
 | Thành phần | Đầu vào | Xử lý | Đầu ra |
 | --- | --- | --- | --- |
-| Router Agent | Câu hỏi, tối đa 12 message gần nhất, chat summary | OpenAI phân loại ý định `RAG` hoặc `GENERAL` | Nhánh xử lý phù hợp. Mặc định ưu tiên RAG cho câu hỏi học thuật. |
+| Router Agent | Câu hỏi, tối đa 12 message gần nhất, chat summary | OpenAI phân loại ý định `RAG` hoặc `GENERAL` | Nhánh xử lý, phạm vi tài liệu và kế hoạch tìm căn cứ cho RAG. |
 | Retrieval Agent | Câu hỏi, `spaceId`, `documentIds` tùy chọn | Tạo query embedding; truy vấn dense ở Qdrant và sparse BM25; RRF hợp nhất; FlashRank chọn top-K | Context chunk gồm nội dung, tài liệu, trang và section. |
-| Synthesis Agent | Câu hỏi, context, history, summary | OpenAI tạo JSON có answer, citation, câu hỏi cô đọng và cờ đủ thông tin | Câu trả lời RAG có citation theo tài liệu/trang. |
-| Evaluator Agent | Answer và context đã chọn | OpenAI chấm faithfulness và phát hiện hallucination | Pass nếu faithful hoặc điểm từ `0.7`; nếu không, thử synthesis lại. |
+| Synthesis Agent | Câu hỏi, context, history, summary | OpenAI tạo câu trả lời và trích dẫn từ bằng chứng đã chọn | Câu trả lời RAG có citation theo tài liệu/trang. |
+| Evaluator Agent | Answer và context đã chọn | OpenAI chấm faithfulness và phát hiện hallucination | Kết quả kiểm tra và các ý cần bổ sung hoặc sửa. |
 | General Chat Agent | Câu hỏi, history, summary | OpenAI trả lời kiến thức chung, không dựa vào document | Câu trả lời không citation. |
 
 ### Luồng RAG chi tiết
 
 1. Router chọn `RAG` khi câu hỏi liên quan tới kiến thức/tài liệu; người dùng có thể giới hạn phạm vi bằng `documentIds`.
-2. Retrieval dùng embedding model đã cấu hình trên Admin để embed câu hỏi, tìm vector trong collection OpenAI và từ khóa qua BM25.
+2. Router có thể chia câu hỏi thành tối đa bốn việc tìm căn cứ. Retrieval dùng embedding model đã cấu hình trên Admin để embed câu hỏi, tìm vector trong collection OpenAI và từ khóa qua BM25.
 3. Reciprocal Rank Fusion (RRF) hợp nhất hai tập kết quả thành tối đa 20 candidate. FlashRank rerank candidate và trả `RETRIEVAL_TOP_K` chunk tốt nhất; nếu FlashRank lỗi, thứ hạng RRF là phương án dự phòng.
 4. Synthesis Agent chỉ dẫn OpenAI trả lời bám sát context và trả citation có `documentId`, `documentName`, `pageNumber` và quote. AI Service gộp citation trùng tài liệu/trang trước khi trả về Backend.
-5. Evaluator Agent kiểm tra answer với context. Nếu không faithful và điểm dưới `0.7`, service synthesis lại tối đa một lần nữa (hai attempt tổng cộng).
+5. Service có thể đọc thêm trang qua backend và sửa câu trả lời khi phát hiện ý thiếu căn cứ. Thời gian còn lại của request giới hạn các bước bổ sung.
 
 ### Fallback và quản lý hội thoại
 
 - Nếu Router chọn `GENERAL`, chatbot trả lời bằng General Chat ngay, không có citation.
-- Nếu RAG không tìm được context, tài liệu không đủ thông tin hoặc không qua kiểm định sau các attempt, chatbot chuyển sang General Chat. Khi fallback từ RAG, câu trả lời có cảnh báo rằng tài liệu không đủ thông tin và không có citation.
+- Khi phạm vi tài liệu chưa rõ, service có thể yêu cầu làm rõ. Khi thiếu bằng chứng, service báo giới hạn của tài liệu và có thể trả `answerFound=false`.
 - Prompt chỉ dùng tối đa 12 message lịch sử gần nhất, cùng chat summary do Backend cung cấp. Backend tạo/cập nhật summary sau mỗi 6 phản hồi assistant để giữ context dài hạn mà không phải gửi toàn bộ lịch sử.
-- Lỗi nhà cung cấp trả lỗi dịch vụ; không chuyển lỗi thành câu trả lời thành công. Khi `RETRIEVAL_ENABLED=false`, chat dùng nội dung trang do backend cung cấp và không truy vấn collection vector. Khởi động lại AI Service sau khi sửa `.env` để nạp key mới.
-- Khi không có kết quả retrieval, AI Service có thể dùng `context` thô do Backend gửi làm phương án dự phòng; nếu context này cũng trống thì chuyển General Chat.
+- Khi nhà cung cấp gặp lỗi, API trả lỗi dịch vụ. Khi `RETRIEVAL_ENABLED=false`, chat dùng nội dung trang do backend cung cấp.
+- Khi kiểm tra câu thiếu nguồn, đối chiếu tài liệu được chọn, trang trong context cuối và trang có trong `citations`.
 
-Các model và ngưỡng retrieval được quản trị viên điều chỉnh qua biến môi trường tại AI Service. Để biết cơ chế lưu lịch sử, phân quyền và broadcast, xem [README Backend](../mora-backend/README.md#điều-phối-chatbot).
+Admin cấu hình model qua backend. Các tham số retrieval nằm trong cấu hình AI Service. Để biết cơ chế lưu lịch sử, phân quyền và broadcast, xem [README Backend](../mora-backend/README.md#điều-phối-chatbot).
 
 ## API
 
@@ -108,6 +108,8 @@ Service chạy dưới prefix `/api`:
 | `POST /api/index` | Chunk, embed và index trang tài liệu vào Qdrant. |
 | `POST /api/parse` | Phân tích tệp PDF. |
 | `POST /api/study/generate` | Sinh flashcard và câu hỏi quiz từ tài liệu đã chọn. |
+| `POST /api/outline`, `POST /api/document-summary` | Tạo dàn ý và tóm tắt tài liệu. |
+| `POST /api/config/validate` | Kiểm tra cấu hình AI. |
 | `GET /health` | Liveness endpoint công khai, không gọi OpenAI/Qdrant. |
 
 Tài liệu tương tác theo schema hiện hành có tại `http://localhost:8000/docs`; ReDoc có tại `http://localhost:8000/redoc`.
@@ -116,7 +118,7 @@ Tài liệu tương tác theo schema hiện hành có tại `http://localhost:80
 
 - Python 3.11+ (Docker image dùng Python 3.11).
 - Qdrant, mặc định `localhost:6333` và gRPC `6334`.
-- OpenAI API key do quản trị viên cấu hình trong AI Service.
+- OpenAI API key và model do quản trị viên cấu hình qua backend.
 
 Khởi động Qdrant bằng Docker Compose ở repo Backend:
 
@@ -140,6 +142,10 @@ Key không nằm trong frontend hoặc request HTTP từ trình duyệt.
 
 Giữ cấu hình Qdrant (`QDRANT_HOST`, `QDRANT_PORT` hoặc `QDRANT_URL`, `QDRANT_API_KEY`) tại service này.
 Không commit `.env`. Giữ AI Service trong mạng nội bộ; frontend chỉ gọi backend có xác thực.
+
+Khi xử lý request cần model, AI đọc cấu hình runtime từ `GET /api/internal/ai-settings/runtime` với header `X-AI-Service-Key`. Nếu không đọc được cấu hình, kiểm tra `BACKEND_URL`, khóa nội bộ ở hai service và cấu hình Admin.
+
+**Trace cho eval.** Cài thêm `requirements-eval.txt` trong môi trường Python của AI. Trước khi khởi động lại service, đặt `EVAL_SPACE_ID` theo mapping của runner, `EVAL_CAPTURE_DIR` tới thư mục capture dùng chung và `EVAL_OTLP_ENDPOINT` tới Phoenix. Xem thứ tự cấu hình ở [README Eval](../eval/README.md).
 
 Có thể điều chỉnh `RETRIEVAL_TOP_K`, `RETRIEVAL_DENSE_LIMIT` và `RETRIEVAL_SPARSE_LIMIT` khi cần tinh chỉnh retrieval.
 
@@ -185,15 +191,7 @@ docker run --env-file .env -p 8000:8000 mora-ai
 
 ## Health check và Docker Compose
 
-`GET /health` là liveness endpoint công khai cho Docker/ECS; nó không gọi OpenAI
-hoặc Qdrant. Để chạy AI cùng toàn bộ Mora, dùng repository
-[`../mora-infra`](../mora-infra/README.md):
-
-```bash
-cd ../mora-infra
-cp .env.example .env
-docker compose --env-file .env up --build
-```
+Dockerfile dùng `PORT` (mặc định `8000`) cho cả Uvicorn và probe `GET /health`. Probe xác nhận tiến trình HTTP đang phục vụ. Xem [cấu hình triển khai](../deploy/README.md).
 
 Khi chạy container, đặt `QDRANT_URL` hoặc `QDRANT_HOST` phù hợp với mạng Docker; `localhost` bên trong container không trỏ về máy host.
 
@@ -205,4 +203,4 @@ Backend mặc định gọi service tại `http://localhost:8000`; thay đổi b
 
 - [Mora Frontend](../mora-frontend/README.md): web client, Space và khu quản trị.
 - [Mora Backend](../mora-backend/README.md): REST API, xác thực, WebSocket và điều phối dữ liệu.
-- [Mora Infra](../mora-infra/README.md): chạy toàn bộ stack bằng Docker Compose.
+- [Cấu hình triển khai](../deploy/README.md): chạy toàn bộ stack bằng Docker Compose.

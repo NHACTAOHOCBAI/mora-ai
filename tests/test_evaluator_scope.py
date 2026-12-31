@@ -46,6 +46,26 @@ class EvidenceRevisionTests(unittest.TestCase):
 
 
 class EvaluatorScopeTests(unittest.TestCase):
+    def test_qc_retry_uses_remaining_time_and_respects_rate_limits(self):
+        with patch.object(chat, "get_client", return_value=Mock()):
+            agent = chat.MultiAgentOrchestrator()
+        for status, budget, calls in [(None, 10, 2), (429, 10, 1), (None, 4, 1)]:
+            failure = chat.RetryableGenerationError("temporary failure")
+            failure.status_code = status
+            with (self.subTest(status=status, budget=budget),
+                  patch.object(chat.time, "monotonic", side_effect=[10, 12]),
+                  patch.object(chat, "generate", side_effect=[failure, json.dumps(PASS)]) as generate):
+                args = dict(question=QUESTION, citations=[dict(sourceId="S1")], timeout=budget)
+                if calls == 2:
+                    verdict = agent.evaluator_agent("Example", [SOURCE], **args)
+                    self.assertTrue(verdict.is_faithful)
+                    agent.client.with_options.assert_called_with(timeout=8, max_retries=0)
+                    self.assertEqual(generate.call_args_list[0].args[1:], generate.call_args_list[1].args[1:])
+                else:
+                    with self.assertRaises(RuntimeError):
+                        agent.evaluator_agent("Example", [SOURCE], **args)
+                self.assertEqual(generate.call_count, calls)
+
     def setUp(self):
         self.enterContext(patch.object(chat, "_revise_grounded_answer",
                                        side_effect=lambda agent, question, history, answer, *args: answer))

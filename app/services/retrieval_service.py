@@ -1,7 +1,8 @@
 import re
+import unicodedata
 from typing import List, Dict, Any, Optional
 from loguru import logger
-from openai import OpenAI
+from openai import APITimeoutError, OpenAI
 from app.services.openai_service import embed
 from app.core.config import settings
 from app.core.eval_trace import annotate_chunks, annotate_eval, annotate_eval_pages, eval_span
@@ -22,6 +23,77 @@ def _preceding_text_id(chunk_id):
     if match and int(match[2]) > 1:
         return f"{match[1]}_chk_{int(match[2]) - 1}"
     return None
+
+
+def _promote_captioned_tables(query, ranked, limit):
+    """Keep an explicitly referenced caption together with its adjacent table."""
+    if limit < 2 or len(ranked) <= limit:
+        return ranked
+    # The Markdown indexer emits a table before flushing the text buffer
+    # containing its caption. Only use an unambiguous pair in the same section.
+    def normalize(text):
+        return " ".join(unicodedata.normalize("NFC", text).casefold().split())
+
+    label = re.compile(r"\b(?:bảng|table) \d+(?:[.-]\d+)*[a-z]?\b")
+    names = set(label.findall(normalize(query)))
+    if not names:
+        return ranked
+    # Mixed blocks may contain a complete table after an illustration.
+    # Require a caption directly above a Markdown header and data row.
+    if len(names) == 1 and len({hit.get("documentId") for hit in ranked}) == 1:
+        embedded = []
+        for hit in ranked:
+            lines = [line.strip() for line in (hit.get("content") or "").splitlines() if line.strip()]
+            for i in range(len(lines) - 3):
+                ref = label.match(normalize(lines[i]).lstrip(" #*_"))
+                if not ref or ref[0] not in names:
+                    continue
+                header, divider, row = lines[i + 1:i + 4]
+                cells = divider.strip("|").split("|")
+                if (len(cells) >= 2 and all(re.fullmatch(r":?-{3,}:?", c.strip()) for c in cells)
+                        and all(len(line.strip("|").split("|")) == len(cells) for line in (header, row))):
+                    embedded.append(hit)
+        if len(embedded) == 1:
+            hit = embedded[0]
+            if hit in ranked[:limit]:
+                return ranked
+            remaining = [item for item in ranked if item is not hit]
+            remaining.insert(limit - 1, hit)
+            return remaining
+    candidates = {item["chunkId"]: item for item in ranked}
+    selected = {item["chunkId"] for item in ranked[:limit]}
+    pairs = []
+    for table in ranked[limit:]:
+        if table.get("chunkType") != "TABLE":
+            continue
+        match = _TABLE_CHUNK_ID.fullmatch(table["chunkId"])
+        if not match:
+            continue
+        # Page headers can split the buffer into consecutive text chunks.
+        # Never cross an unseen chunk, another caption or a section boundary.
+        index = int(match[2])
+        while True:
+            index += 1
+            text = candidates.get(f"{match[1]}_chk_{index}")
+            if not text or text.get("chunkType") != "TEXT" or any(
+                text.get(k) != table.get(k) for k in ("documentId", "pageNumber", "sectionPath")
+            ):
+                break
+            title = normalize(text.get("content") or "").lstrip(" #*_")
+            ref = label.match(title)
+            if ref:
+                if ref[0] in names and text["chunkId"] in selected:
+                    pairs.append((text, table))
+                break
+    if not pairs:
+        return ranked
+    # Preserve the highest ranked pair, even if its caption was last in top K.
+    caption, table = min(pairs, key=lambda pair: ranked.index(pair[0]))
+    others = [item for item in ranked if item is not table]
+    if others[limit - 1] is caption:
+        others[limit - 2], others[limit - 1] = caption, others[limit - 2]
+    others.insert(limit - 1, table)
+    return others
 
 
 def _attach_table_units(space_id, selected):
@@ -111,6 +183,37 @@ def _combine_ranks(fused, reranked):
     return sorted(reranked, key=lambda item: scores[item["chunkId"]], reverse=True)
 
 
+def _defer_repeated_text(ranked, limit):
+    """Prefer distinct passages over repeated page furniture within a document."""
+    seen = {}
+    primary, deferred = [], []
+    for item in ranked:
+        text = item.get("content") or ""
+        if item.get("chunkType") == "TEXT" and text.strip():
+            # Preserve word boundaries, case and digits in codes and measurements.
+            key = (item["documentId"], re.sub(r"\s*:\s*", ":", " ".join(text.split())))
+            if key in seen:
+                deferred.append((seen[key], item))
+                continue
+            seen[key] = len(primary)
+        primary.append(item)
+    # Prefer a copy on the same page as the highest-ranked selected table or figure.
+    # Move the entire hit so citations, section metadata and text stay together.
+    pages = {}
+    for rank, item in enumerate(primary[:limit]):
+        if item.get("chunkType") in {"TABLE", "DIAGRAM"}:
+            pages.setdefault((item["documentId"], item["pageNumber"]), rank)
+
+    def page_rank(hit):
+        return pages.get((hit["documentId"], hit.get("pageNumber")), limit)
+
+    for index, item in deferred:
+        if index < limit and page_rank(item) < page_rank(primary[index]):
+            primary[index], item = item, primary[index]
+        primary.append(item)
+    return primary
+
+
 def _reserve_candidates(selected, ranked, fused, agreement):
     kept = {item["chunkId"] for item in selected}
     structured_pages = {
@@ -154,7 +257,12 @@ def hybrid_retrieve(
                 space_id, document_ids)
 
     # 1. Tạo Query Vector
-    query_vector = embed(openai_client, [query], operation="retrieval_embedding")[0]
+    embedding_timeout = None
+    try:
+        query_vector = embed(openai_client, [query], operation="retrieval_embedding")[0]
+    except APITimeoutError as error:
+        embedding_timeout = error
+        query_vector = None
 
     # 2. Dense Search (Qdrant) & Sparse Search (BM25)
     dense_hits = []
@@ -170,12 +278,15 @@ def hybrid_retrieve(
             annotate_eval_pages(dense_hits)
             annotate_chunks(dense_hits, "score")
     else:
-        annotate_eval(dense_skip_reason="empty_embedding")
+        annotate_eval(dense_skip_reason="embedding_timeout" if embedding_timeout else "empty_embedding")
 
+    # Anchor lexical matches to the user's wording when the task stands alone.
+    lexical_query = original_question.strip() or query
     with eval_span("sparse_search", {"limit": settings.retrieval_sparse_limit}, kind="RETRIEVER"):
+        annotate_eval(query_source="original" if original_question.strip() else "task")
         sparse_hits = vector_store.search_sparse(
             space_id=space_id,
-            query=query,
+            query=lexical_query,
             limit=settings.retrieval_sparse_limit,
             document_ids=document_ids
         )
@@ -193,6 +304,9 @@ def hybrid_retrieve(
         annotate_eval_pages(merged_candidates)
         annotate_chunks(merged_candidates, "rrf_score")
     if not merged_candidates:
+        # An unavailable dense search is not proof that the document lacks evidence.
+        if embedding_timeout is not None:
+            raise embedding_timeout
         logger.warning(f"[Retrieval Agent] Không tìm thấy chunk nào trong Vector Store cho Space {space_id}.")
         return []
 
@@ -213,7 +327,8 @@ def hybrid_retrieve(
                     }
                     for item in merged_candidates
                 ]
-                rerank_request = RerankRequest(query=query, passages=passages)
+                rerank_request = RerankRequest(query=lexical_query, passages=passages)
+                annotate_eval(rerank_query_source="original" if original_question.strip() else "task")
                 rerank_results = active_ranker.rerank(rerank_request)
 
                 ranked = [dict(hit["meta"], rerank_score=float(hit["score"])) for hit in rerank_results]
@@ -227,7 +342,8 @@ def hybrid_retrieve(
         annotate_eval(rerank_fallback="too_few_candidates" if active_ranker else "ranker_unavailable")
 
     with eval_span("context_selection", {"limit": target_top_k}, kind="RETRIEVER"):
-        ranked = _combine_ranks(merged_candidates, ranked)
+        ranked = _defer_repeated_text(_combine_ranks(merged_candidates, ranked), target_top_k)
+        ranked = _promote_captioned_tables(lexical_query, ranked, target_top_k)
         initial = _attach_table_units(space_id, ranked[:target_top_k])
         attached = {
             _preceding_text_id(item["chunkId"]): item["tableContext"]["prefix"].strip()

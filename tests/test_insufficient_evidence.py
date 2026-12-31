@@ -38,6 +38,28 @@ class InsufficientEvidenceTests(unittest.TestCase):
                 self.assertTrue(all(call.args[1] == [source] for call in synthesis.call_args_list))
                 self.assertTrue(all(call.kwargs["validation_reason"] is None for call in synthesis.call_args_list))
 
+    def test_rerank_wording_only_for_single_standalone_search(self):
+        question = "Which pump uses less power?"
+        for summary, count, expected in [("", 1, question), ("Compare the new pumps", 1, ""), ("", 2, "")]:
+            tasks = [chat.EvidenceTask(action="search", query=f"pump {i}") for i in range(count)]
+            scope = chat.RoutedDocumentScope(**chat.DEFAULT_SCOPE.model_dump(),
+                evidence_plan=chat.EvidencePlan(tasks=tasks), resolved_query="pump power")
+
+            def plan(client, model, question, evidence_plan, scope, catalog, explicit, search, **kwargs):
+                search("pump 0", [1])
+                search("additional details", [1])
+                return EvidenceResult(sources=[])
+
+            with (
+                patch.object(chat, "get_client", return_value=Mock()),
+                patch.object(chat.MultiAgentOrchestrator, "route_agent", return_value=("RAG", scope)),
+                patch.object(chat, "execute_plan", side_effect=plan),
+                patch.object(chat.MultiAgentOrchestrator, "retrieval_agent", return_value=[]) as retrieve,
+            ):
+                chat.generate_chat_response(ChatRequest(question=question, history=[], chat_summary=summary,
+                                                        document_ids=[1]))
+                self.assertEqual([c.kwargs["original_question"] for c in retrieve.call_args_list], [expected, ""])
+
     def test_uses_reserve_only_after_first_synthesis_finds_insufficient_evidence(self):
         first = dict(documentId=1, pageNumber=1, text="Bảng phụ", chunkId="first")
         backup = dict(documentId=1, pageNumber=2, text="Bảng kết quả", chunkId="backup")

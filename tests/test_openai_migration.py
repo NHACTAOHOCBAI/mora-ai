@@ -28,6 +28,15 @@ from app.services.chunking_service import extract_semantic_chunks_from_pages
 
 
 class OpenAiMigrationTests(unittest.TestCase):
+    def test_generated_text_safe_for_storage_before_review_and_on_output(self):
+        raw = "Độ dài\x0012\x0034\n" + r"\alpha = 5\;\u0000"
+        expected = "Độ dài 12 34\n" + r"\alpha = 5\;\u0000"
+        for model in (chat_service.EvidenceRevision, chat_service.RefusalSentence):
+            self.assertEqual(model.model_validate_json(json.dumps({"answer": raw})).answer, expected)
+        response = chat_service.ChatResponse(answerFound=True, answer=raw, citations=[])
+        self.assertEqual(response.answer, expected)
+        self.assertEqual(chat_service.ChatSummarizeResponse(summary=raw).summary, expected)
+
     def setUp(self):
         self.enterContext(patch.object(chat_service, "_revise_grounded_answer",
                                        side_effect=lambda agent, question, history, answer, *args: answer))
@@ -117,9 +126,10 @@ class OpenAiMigrationTests(unittest.TestCase):
             intent, scope = agent.route_agent("What is the warranty period?", "", [], {5: "Manual"})
             self.assertEqual(intent, "RAG")
             self.assertEqual(scope, chat_service.DEFAULT_SCOPE)
-            sdk.with_options.assert_called_once_with(timeout=min(settings.openai_timeout, 10.0), max_retries=0)
+            sdk.with_options.assert_called_once_with(timeout=min(settings.openai_timeout, 6.0), max_retries=0)
             with self.assertRaisesRegex(RuntimeError, chat_service.AI_ERROR):
                 agent.route_agent("What is the warranty period?", "", [], {5: "Manual A", 6: "Manual B"})
+            sdk.with_options.assert_called_with(timeout=min(settings.openai_timeout, 10.0), max_retries=0)
 
     def test_liveness_health_endpoint_is_public_and_lightweight(self):
         response = self.client.get("/health")

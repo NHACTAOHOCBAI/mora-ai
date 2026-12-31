@@ -135,6 +135,21 @@ def _related_rows(text, query):
     return [row for _, row in rows]
 
 
+def prioritize_named_rows(question, sources):
+    """Order an unordered search result before assigning citation IDs."""
+    query = _norm(question)
+
+    def explicit_row(source):
+        if source.get("chunkType") != "TABLE":
+            return False
+        return any(
+            len(re.findall(r"\w+", row["rowLabel"])) >= 2 and _mentions(query, row["rowLabel"])
+            for row in _related_rows(_table_text(source), query)
+        )
+
+    return sorted(sources, key=explicit_row, reverse=True)
+
+
 def prepare_tables(question, sources, budget):
     """Auxiliary data only. Never add the derived text to the citation sources."""
     remaining = budget - sum(len(s["text"]) + len(s.get("evidenceTask") or "") + 128 for s in sources)
