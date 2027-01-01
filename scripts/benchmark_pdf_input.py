@@ -4,10 +4,8 @@ Run from mora-ai with OPENAI_API_KEY set. Results (including model outputs) are
 written to the system temp directory unless --output-dir is provided.
 """
 import argparse
-import base64
 import json
 import os
-import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -53,7 +51,7 @@ def write_report(output_dir, summary):
         f"- Model used for both paths: `{summary['model']}`.",
         "- Path A: PDFium renders each page; one Responses API image request per page.",
         "- Path B: one Responses API request with the complete PDF (`detail: high`).",
-        "- Admin runtime was unavailable; costs are omitted because its configured price table could not be read.",
+        "- Standalone run, no Admin pricing applied.",
         "",
         "| PDF | Pages | Image path (s / requests / tokens) | Direct PDF (s / requests / tokens) | Direct page markers |",
         "|---|---:|---:|---:|---:|",
@@ -64,7 +62,7 @@ def write_report(output_dir, summary):
         markers = direct["page_markers"]
         lines.append(
             f"| {row['file']} | {row['pages']} | {image['seconds']:.1f} / {image['requests']} / "
-            f"{image['usage']['total_tokens']} | {direct['seconds']:.1f} / 1 / "
+            f"{image['usage']['total_tokens']} | {direct['seconds']:.1f} / {direct['requests']} / "
             f"{direct['usage']['total_tokens']} | {markers}/{row['pages']} |"
         )
     lines.extend([
@@ -73,16 +71,6 @@ def write_report(output_dir, summary):
         f"{direct_time:.1f}s and {direct_tokens:,} tokens. Direct PDF was "
         f"{(1 - direct_time / image_time) * 100:.1f}% faster and used "
         f"{(1 - direct_tokens / image_tokens) * 100:.1f}% fewer tokens in this run.",
-        "",
-        "## Quality notes",
-        "",
-        "- Direct PDF emitted page headings for every page in the slide and table samples; it emitted "
-        "26 of 27 headings for the technical sample.",
-        "- In inspected diagram pages, the image-per-page output included explicit diagram/garment "
-        "descriptions and separated actors/flows. Direct PDF mostly transcribed visible labels and "
-        "did not preserve those visual explanations on the inspected pages.",
-        "- These are representative spot checks, not a full human accuracy score. Review the paired "
-        "Markdown files before changing production behavior.",
         "",
         "## Output files",
         "",
@@ -117,8 +105,9 @@ def main():
     # Import after argument/key validation; this reuses the exact current image
     # renderer and extraction instructions without changing production code.
     sys.path.insert(0, str(ROOT))
-    from app.services import openai_service, parser_service
-    parser_service.get_client = lambda: client
+    from app.services import openai_service, parser_service as direct
+    import image_parser_baseline as parser_service
+    direct.get_client = parser_service.get_client = lambda: client
     parser_service.settings.openai_parser_model = args.model
 
     rows = []
@@ -141,31 +130,18 @@ def main():
         (output_dir / f"{stem}.image-pages.md").write_text(image_text, encoding="utf-8")
         print(f"[{stem}] image-per-page selesai {image_seconds:.1f}s", flush=True)
 
-        instructions = (
-            parser_service.IMAGE_INSTRUCTIONS
-            + "\nThe input is a multi-page PDF. Extract every page in order. "
-              "Start each page with exactly '## Page N' using the original 1-based page number. "
-              "Do not merge content across pages. Return only the page sections in Markdown."
-        )
-        file_data = "data:application/pdf;base64," + base64.b64encode(data).decode("ascii")
+        direct_usage = []
+        direct.record_usage = lambda response, model, operation: direct_usage.append(usage_dict(response))
         started = time.perf_counter()
-        response = client.responses.create(
-            model=args.model,
-            input=[{"role": "user", "content": [
-                {"type": "input_file", "filename": pdf_path.name,
-                 "file_data": file_data, "detail": "high"},
-                {"type": "input_text", "text": "Extract all visible content from this PDF."},
-            ]}],
-            instructions=instructions,
-            store=False,
-        )
+        parsed = direct.parse_pdf_direct(data, time.monotonic() + 1800)
         direct_seconds = time.perf_counter() - started
-        direct_text = (response.output_text or "").strip()
+        page_markers = [item["pageNumber"] for item in parsed]
+        direct_text = "\n\n".join(
+            f"## Page {item['pageNumber']}\n\n{item['text']}" for item in parsed
+        )
         (output_dir / f"{stem}.direct-pdf.md").write_text(direct_text, encoding="utf-8")
-        usage = usage_dict(response)
-        page_markers = [
-            int(match) for match in re.findall(r"(?im)^## Page (\d+)\s*$", direct_text)
-        ]
+        usage = {key: sum(item[key] or 0 for item in direct_usage)
+                 for key in ("input_tokens", "output_tokens", "total_tokens")}
         row = {
             "file": pdf_path.name,
             "pages": pages,
@@ -182,7 +158,7 @@ def main():
             },
             "direct_pdf": {
                 "seconds": round(direct_seconds, 3),
-                "requests": 1,
+                "requests": len(direct_usage),
                 "output_characters": len(direct_text),
                 "usage": usage,
                 "page_markers": len(page_markers),
@@ -195,7 +171,7 @@ def main():
     summary = {
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "model": args.model,
-        "pricing": "not estimated: Admin runtime pricing was unavailable",
+        "pricing": "not estimated: standalone run",
         "results": rows,
     }
     (output_dir / "benchmark.json").write_text(

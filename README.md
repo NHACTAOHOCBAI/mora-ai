@@ -18,7 +18,7 @@ Frontend không gọi AI Service trực tiếp. Backend chịu trách nhiệm x�
 
 ## Khả năng chính
 
-- Phân tích PDF theo trang, hỗ trợ nội dung và bố cục/diagram qua OpenAI.
+- Gửi nguyên PDF qua OpenAI Responses API dưới dạng `input_file`, nhận Markdown theo từng trang vật lý. PDFium chỉ đếm trang. Kiểm tra số lượng, thứ tự và nội dung trước khi lập chỉ mục. Thử lại toàn bộ file tối đa một lần khi lỗi tạm thời hoặc đầu ra thiếu trang. Nếu tài liệu vượt giới hạn của model, yêu cầu có thể thất bại. Không tự chuyển sang ảnh.
 - Semantic chunking, tạo embedding và index tài liệu vào Qdrant.
 - Hybrid retrieval (dense + BM25), rerank bằng FlashRank và trả citation cho chat.
 - Chat, tóm tắt chat và đánh giá faithfulness.

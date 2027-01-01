@@ -1,16 +1,16 @@
 import base64
 from contextlib import closing
-import io
-import math
 from threading import Lock
 import time
 import pypdfium2
 from loguru import logger
+from openai import APIConnectionError, OpenAIError
+from pydantic import BaseModel, ConfigDict, ValidationError
 from app.core.config import settings
-from app.services.openai_service import RetryableGenerationError, get_client, generate
+from app.core.eval_trace import eval_span
+from app.core.usage_tracking import record_usage
+from app.services.openai_service import RetryableGenerationError, get_client
 
-
-MAX_IMAGE_EDGE = 2400
 _PDFIUM_LOCK = Lock()
 
 IMAGE_INSTRUCTIONS = (
@@ -32,80 +32,77 @@ IMAGE_INSTRUCTIONS = (
 )
 
 
-def _render_png(document, page_index):
-    # PDFium calls must not overlap even when two uploads are parsed concurrently.
-    with _PDFIUM_LOCK, closing(document[page_index]) as page:
-        width, height = page.get_size()
-        edge = max(width, height)
-        if not math.isfinite(edge) or min(width, height) <= 0:
-            raise ValueError("Invalid PDF page dimensions")
-        scale = min(200 / 72, MAX_IMAGE_EDGE / edge)
-        bitmap = page.render(scale=scale)
-        try:
-            with bitmap.to_pil() as image, io.BytesIO() as output:
-                image.save(output, format="PNG")
-                return output.getvalue()
-        finally:
-            bitmap.close()
+PDF_INSTRUCTIONS = (
+    IMAGE_INSTRUCTIONS.replace("trên ảnh một trang PDF", "trên từng trang PDF")
+    + " Trích xuất toàn bộ PDF theo thứ tự vật lý, kể cả trang bìa và trang trắng. "
+    "Mỗi trang tạo đúng một phần tử pages, pageNumber bắt đầu từ 1, không dùng số in trên trang. "
+    "Không ghép trang. Trường text chỉ chứa Markdown của trang tương ứng."
+)
 
 
-def _read_page_image(client, model, png, deadline):
+class ParsedPage(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    pageNumber: int
+    text: str
+
+
+class ParsedPDF(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    pages: list[ParsedPage]
+
+
+def parse_pdf_direct(pdf_bytes, deadline):
+    started = time.monotonic()
+    if started >= deadline:
+        raise TimeoutError("PDF parsing deadline exceeded")
+    with _PDFIUM_LOCK, closing(pypdfium2.PdfDocument(pdf_bytes)) as document:
+        count = len(document)
+    if not count:
+        raise ValueError("PDF has no pages")
+
+    client = get_client()
+    model = settings.openai_parser_model
     content = [{"role": "user", "content": [
-        {"type": "input_image", "image_url": "data:image/png;base64," + base64.b64encode(png).decode("ascii"),
-         "detail": "high"},
+        {"type": "input_file", "filename": "document.pdf", "detail": "high",
+         "file_data": "data:application/pdf;base64," + base64.b64encode(pdf_bytes).decode("ascii")},
+        {"type": "input_text", "text": f"Trích xuất đủ {count} trang PDF."},
     ]}]
     for attempt in range(2):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("PDF parsing deadline exceeded")
         try:
-            attempt_client = client.with_options(
-                timeout=min(settings.pdf_page_timeout_seconds, remaining), max_retries=0,
-            )
-            markdown = generate(attempt_client, model, content, IMAGE_INSTRUCTIONS, operation="pdf_parsing").strip()
-            if not markdown:
-                raise RetryableGenerationError("Empty page extraction")
-        except (RetryableGenerationError, TimeoutError):
-            if attempt == 1:
-                raise
-        else:
-            if time.monotonic() >= deadline:
-                raise TimeoutError("PDF parsing deadline exceeded")
-            return markdown
-
-
-def parse_pdf_images(pdf_bytes, deadline):
-    if time.monotonic() >= deadline:
-        raise TimeoutError("PDF parsing deadline exceeded")
-    with _PDFIUM_LOCK:
-        document = pypdfium2.PdfDocument(pdf_bytes)
-    try:
-        with _PDFIUM_LOCK:
-            page_count = len(document)
-        if not page_count:
-            raise ValueError("PDF không có trang để xử lý")
-        client = get_client()
-        model = settings.openai_parser_model
-        pages = []
-        for page_index in range(page_count):
-            page_num = page_index + 1
-            try:
+            with eval_span("pdf_parsing", {"llm.model_name": model, "structured": True,
+                                           "pages": count, "attempt": attempt + 1}, kind="LLM"):
+                response = client.with_options(timeout=remaining, max_retries=0).responses.parse(
+                    model=model, input=content, instructions=PDF_INSTRUCTIONS,
+                    text_format=ParsedPDF, store=False,
+                )
+                record_usage(response, model, "pdf_parsing")
                 if time.monotonic() >= deadline:
                     raise TimeoutError("PDF parsing deadline exceeded")
-                png = _render_png(document, page_index)
-                text = _read_page_image(client, model, png, deadline)
-                pages.append({"pageNumber": page_num, "text": text})
-                del png
-            except Exception as error:
-                logger.warning(
-                    "PDF image parsing failed on page {} of {} (reason={}, remaining_seconds={:.2f})",
-                    page_num, page_count,
-                    "pdf_deadline_exceeded" if isinstance(error, TimeoutError)
-                    else getattr(error, "error_type", type(error).__name__),
-                    max(0, deadline - time.monotonic()),
-                )
-                raise
-        return pages
-    finally:
-        with _PDFIUM_LOCK:
-            document.close()
+                if response.status == "incomplete":
+                    raise RetryableGenerationError("Incomplete PDF extraction")
+                if response.status != "completed" or response.output_parsed is None:
+                    raise RuntimeError("PDF extraction unavailable")
+                pages = response.output_parsed.pages
+                if len(pages) != count or any(
+                    page.pageNumber != i or not page.text.strip() or "\x00" in page.text
+                    for i, page in enumerate(pages, 1)
+                ):
+                    raise RetryableGenerationError("Invalid PDF page sequence or content")
+                logger.info("Direct PDF pages={} requests={} seconds={:.3f}",
+                            count, attempt + 1, time.monotonic() - started)
+                return [{"pageNumber": page.pageNumber, "text": page.text.strip()} for page in pages]
+        except OpenAIError as error:
+            status = getattr(error, "status_code", None)
+            transient = isinstance(error, APIConnectionError) or status in (408, 409, 429) or (
+                isinstance(status, int) and status >= 500
+            )
+            if attempt or not transient or getattr(error, "code", None) in (
+                "credit_balance_exhausted", "insufficient_quota"
+            ):
+                raise RuntimeError("PDF provider request failed") from None
+        except (RetryableGenerationError, ValidationError):
+            if attempt:
+                raise RuntimeError("Incomplete PDF extraction") from None

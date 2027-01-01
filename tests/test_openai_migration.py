@@ -408,7 +408,7 @@ class OpenAiMigrationTests(unittest.TestCase):
         self.assertEqual(set(paths["/api/chat"]["post"]["responses"]["200"]["content"]),
                          {"application/json"})
 
-    def test_every_pdf_page_is_sent_as_an_image_and_markdown_retained(self):
+    def test_one_pdf_request_preserves_markdown_and_page_numbers(self):
         writer = pypdf.PdfWriter()
         # Text, vector diagram with a footer, scan, and blank page.
         for body in (
@@ -438,11 +438,8 @@ class OpenAiMigrationTests(unittest.TestCase):
         sdk = Mock()
         sdk.with_options.return_value = sdk
         extracted = ["Full text page", markdown, "Scan content", "[Trang trắng]"]
-        sdk.responses.create.side_effect = [SimpleNamespace(status="completed", output_text=text) for text in extracted]
-        with (
-            patch.object(parser_service, "get_client", return_value=sdk),
-            patch.object(pypdf.PageObject, "extract_text", side_effect=AssertionError("Upload must use images")),
-        ):
+        sdk.responses.parse.return_value = self.pdf_response(list(enumerate(extracted, 1)))
+        with patch.object(parser_service, "get_client", return_value=sdk):
             response = self.client.post("/api/parse", files={"file": ("lesson.pdf", stream.getvalue(), "application/pdf")})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["pages"], [
@@ -452,70 +449,84 @@ class OpenAiMigrationTests(unittest.TestCase):
         diagrams = [chunk for chunk in chunks if chunk.chunkType == "DIAGRAM"]
         self.assertEqual([(chunk.pageNumber, chunk.content) for chunk in diagrams],
                          [(2, "[MÔ TẢ SƠ ĐỒ / HÌNH ẢNH]\nBiểu đồ")])
-        self.assertEqual(sdk.with_options.call_count, len(extracted))
-        for call in sdk.with_options.call_args_list:
-            self.assertEqual(call.kwargs, {"timeout": 45, "max_retries": 0})
-        for call in sdk.responses.create.call_args_list:
-            image, = call.kwargs["input"][0]["content"]
-            self.assertEqual(image["type"], "input_image")
-            prefix, png = image["image_url"].split(",", 1)
-            self.assertEqual(prefix, "data:image/png;base64")
-            with Image.open(io.BytesIO(base64.b64decode(png))) as rendered:
-                self.assertEqual(rendered.format, "PNG")
-                self.assertLessEqual(max(rendered.size), 2400)
+        sdk.responses.parse.assert_called_once()
+        kwargs = sdk.responses.parse.call_args.kwargs
+        self.assertFalse(kwargs["store"])
+        self.assertIs(kwargs["text_format"], parser_service.ParsedPDF)
+        file, instruction = kwargs["input"][0]["content"]
+        self.assertEqual(file["type"], "input_file")
+        self.assertEqual(instruction["type"], "input_text")
+        prefix, data = file["file_data"].split(",", 1)
+        self.assertEqual(prefix, "data:application/pdf;base64")
+        self.assertEqual(base64.b64decode(data), stream.getvalue())
+        self.assertEqual(sdk.with_options.call_args.kwargs["max_retries"], 0)
 
-    def test_failed_middle_page_retries_once_and_returns_no_partial_pages(self):
+    @staticmethod
+    def pdf_response(entries, status="completed"):
+        pages = [dict(pageNumber=n, text=text) for n, text in entries]
+        return SimpleNamespace(status=status, usage=None, output_parsed=parser_service.ParsedPDF(pages=pages))
+
+    def test_invalid_pdf_output_never_returns_partial_pages(self):
         writer = pypdf.PdfWriter()
-        for _ in range(3):
+        for _ in range(2):
             writer.add_blank_page(width=180, height=180)
         stream = io.BytesIO()
         writer.write(stream)
-        sdk = Mock()
-        sdk.with_options.return_value = sdk
-        sdk.responses.create.side_effect = [
-            SimpleNamespace(status="completed", output_text="First"),
-            SimpleNamespace(status="completed", output_text=" "),
-            openai_service.APIConnectionError(request=Mock()),
-        ]
-        with patch.object(parser_service, "get_client", return_value=sdk):
-            response = self.client.post("/api/parse", files={"file": ("lesson.pdf", stream.getvalue(), "application/pdf")})
-        self.assertEqual(response.status_code, 503)
-        self.assertNotIn("pages", response.json())
-        self.assertEqual(sdk.responses.create.call_count, 3)
-        retry_calls = sdk.responses.create.call_args_list[1:]
-        self.assertEqual(retry_calls[0].kwargs["input"], retry_calls[1].kwargs["input"])
+        for entries in ([(1, "a")], [(1, "a"), (1, "b")], [(2, "b"), (1, "a")],
+                        [(1, "a"), (2, " ")], [(1, "a"), (2, "b"), (3, "c")]):
+            with self.subTest(entries=entries), patch.object(parser_service, "get_client") as client:
+                parse = client.return_value.with_options.return_value.responses.parse
+                parse.return_value = self.pdf_response(entries)
+                response = self.client.post("/api/parse", files={"file": ("lesson.pdf", stream.getvalue())})
+                self.assertEqual(response.status_code, 503)
+                self.assertNotIn("pages", response.json())
+                self.assertEqual(parse.call_count, 2)
 
-    def test_long_pdf_retries_with_remaining_budget_and_returns_every_page(self):
-        sdk = Mock()
-        sdk.with_options.return_value = sdk
-        now = [0.0]
-        attempts = 0
+    def test_whole_pdf_retry_respects_remaining_budget(self):
+        doc = Mock()
+        doc.__len__ = Mock(return_value=1)
+        for first in [APITimeoutError(request=Mock()), self.pdf_response([], "incomplete")]:
+            with (patch.object(parser_service, "get_client") as client,
+                  patch.object(parser_service.pypdfium2, "PdfDocument", return_value=doc),
+                  patch.object(parser_service, "time") as clock):
+                now = [0]
+                clock.monotonic.side_effect = lambda: now[0]
+                calls = client.return_value.with_options
+                def respond(**kwargs):
+                    if now[0] == 0:
+                        now[0] = 1180
+                        if isinstance(first, Exception):
+                            raise first
+                        return first
+                    return self.pdf_response([(1, "ok")])
+                calls.return_value.responses.parse.side_effect = respond
+                self.assertEqual(parser_service.parse_pdf_direct(b"pdf", 1200), [{"pageNumber": 1, "text": "ok"}])
+                self.assertEqual([c.kwargs["timeout"] for c in calls.call_args_list], [1200, 20])
 
-        def read_page(**kwargs):
-            nonlocal attempts
-            attempts += 1
-            if attempts == 56:
-                now[0] = 1188.0
-            if attempts == 57:
-                now[0] = 1192.0
-                raise APITimeoutError(request=Mock())
-            return SimpleNamespace(status="completed", output_text="Extracted page")
+    def test_pdf_expired_budget_prevents_another_request(self):
+        doc = Mock()
+        doc.__len__ = Mock(return_value=1)
+        with (patch.object(parser_service, "get_client") as client,
+              patch.object(parser_service.pypdfium2, "PdfDocument", return_value=doc),
+              patch.object(parser_service, "time") as clock):
+            clock.monotonic.side_effect = [0, 1, 10]
+            parse = client.return_value.with_options.return_value.responses.parse
+            parse.side_effect = APITimeoutError(request=Mock())
+            with self.assertRaises(TimeoutError):
+                parser_service.parse_pdf_direct(b"pdf", 10)
+            parse.assert_called_once()
+            doc.close.assert_called_once()
 
-        sdk.responses.create.side_effect = read_page
-        document = Mock()
-        document.__len__ = Mock(return_value=57)
-        with (
-            patch.object(parser_service, "time", SimpleNamespace(monotonic=lambda: now[0])),
-            patch.object(parser_service.pypdfium2, "PdfDocument", return_value=document),
-            patch.object(parser_service, "_render_png", return_value=b"page"),
-            patch.object(parser_service, "get_client", return_value=sdk),
-        ):
-            pages = parser_service.parse_pdf_images(b"pdf", deadline=1200)
-
-        self.assertEqual([page["pageNumber"] for page in pages], list(range(1, 58)))
-        self.assertEqual(attempts, 58)
-        self.assertEqual([call.kwargs["timeout"] for call in sdk.with_options.call_args_list[-2:]], [12, 8])
-        document.close.assert_called_once_with()
+    def test_provider_refusal_is_not_retried(self):
+        doc = Mock()
+        doc.__len__ = Mock(return_value=1)
+        with (patch.object(parser_service, "get_client") as client,
+              patch.object(parser_service.pypdfium2, "PdfDocument", return_value=doc)):
+            parse = client.return_value.with_options.return_value.responses.parse
+            parse.return_value = SimpleNamespace(status="completed", output_parsed=None, usage=None)
+            with self.assertRaises(RuntimeError):
+                parser_service.parse_pdf_direct(b"pdf", float("inf"))
+            parse.assert_called_once()
 
     def test_pdf_parse_http_deadline_does_not_wait_for_a_stuck_worker(self):
         release = Event()
@@ -526,7 +537,7 @@ class OpenAiMigrationTests(unittest.TestCase):
 
         with (
             patch.object(settings, "pdf_parse_timeout_seconds", 0.05),
-            patch("app.api.v1.endpoints.parse.parse_pdf_images", side_effect=stuck_parse),
+            patch("app.api.v1.endpoints.parse.parse_pdf_direct", side_effect=stuck_parse),
         ):
             try:
                 response = self.client.post("/api/parse", files={"file": ("lesson.pdf", b"pdf", "application/pdf")})
@@ -690,7 +701,7 @@ class OpenAiMigrationTests(unittest.TestCase):
             started.set()
             release.wait(timeout=5)
             return [{"pageNumber": 1, "text": "Parsed"}]
-        with patch("app.api.v1.endpoints.parse.parse_pdf_images", side_effect=slow_parse), \
+        with patch("app.api.v1.endpoints.parse.parse_pdf_direct", side_effect=slow_parse), \
                 TestClient(app) as client, ThreadPoolExecutor(max_workers=2) as pool:
             parse = pool.submit(client.post, "/api/parse", files={"file": ("lesson.pdf", b"pdf", "application/pdf")})
             try:

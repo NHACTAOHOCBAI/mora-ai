@@ -4,7 +4,7 @@ import anyio
 from fastapi import APIRouter, UploadFile, File, HTTPException
 from loguru import logger
 from app.core.config import settings
-from app.services.parser_service import parse_pdf_images
+from app.services.parser_service import parse_pdf_direct
 from app.core.usage_tracking import collect_usage
 from app.core.runtime_config import RuntimeConfigurationError
 
@@ -13,7 +13,11 @@ router = APIRouter()
 
 def _parse_with_usage(content: bytes, deadline: float):
     with collect_usage() as usage:
-        parsed_pages = parse_pdf_images(content, deadline)
+        parsed_pages = parse_pdf_direct(content, deadline)
+        logger.info("PDF usage pages={} input={} output={} cost_vnd={:.2f}",
+                    len(parsed_pages), sum(item["inputTokens"] for item in usage),
+                    sum(item["outputTokens"] for item in usage),
+                    sum(item["estimatedCostVnd"] for item in usage))
         return {"status": "success", "pages": parsed_pages, "usage": usage}
 
 
