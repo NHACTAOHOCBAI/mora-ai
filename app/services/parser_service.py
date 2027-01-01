@@ -10,6 +10,7 @@ from app.core.config import settings
 from app.core.eval_trace import eval_span
 from app.core.usage_tracking import record_usage
 from app.services.openai_service import RetryableGenerationError, get_client
+from app.services.pdf_markers import mark_pdf
 
 _PDFIUM_LOCK = Lock()
 
@@ -37,13 +38,20 @@ PDF_INSTRUCTIONS = (
     + " Trích xuất toàn bộ PDF theo thứ tự vật lý, kể cả trang bìa và trang trắng. "
     "Mỗi trang tạo đúng một phần tử pages, pageNumber bắt đầu từ 1, không dùng số in trên trang. "
     "Không ghép trang. Trường text chỉ chứa Markdown của trang tương ứng."
+    " Mỗi trang có hai nhãn ở lề trên và dưới. Chép chính xác cả dấu ngoặc và mã cuối của "
+    "nhãn [MORA_PAGE_..._START_...] vào startMarker, nhãn [MORA_PAGE_..._END_...] vào endMarker. "
+    "Chỉ chép nội dung giữa hai nhãn cùng trang vào text. Không đưa nhãn vào text. "
+    "Không chuyển bảng, hình hoặc phần nối tiếp sang trang khác, kể cả khi câu bị ngắt. "
+    "Nếu giữa hai nhãn không có nội dung, text là [Trang trắng]."
 )
 
 
 class ParsedPage(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
+    startMarker: str
     pageNumber: int
     text: str
+    endMarker: str
 
 
 class ParsedPDF(BaseModel):
@@ -59,12 +67,15 @@ def parse_pdf_direct(pdf_bytes, deadline):
         count = len(document)
     if not count:
         raise ValueError("PDF has no pages")
+    marked_pdf, markers = mark_pdf(pdf_bytes)
+    if len(markers) != count:
+        raise ValueError("PDF page count mismatch")
 
     client = get_client()
     model = settings.openai_parser_model
     content = [{"role": "user", "content": [
         {"type": "input_file", "filename": "document.pdf", "detail": "high",
-         "file_data": "data:application/pdf;base64," + base64.b64encode(pdf_bytes).decode("ascii")},
+         "file_data": "data:application/pdf;base64," + base64.b64encode(marked_pdf).decode("ascii")},
         {"type": "input_text", "text": f"Trích xuất đủ {count} trang PDF."},
     ]}]
     for attempt in range(2):
@@ -88,6 +99,8 @@ def parse_pdf_direct(pdf_bytes, deadline):
                 pages = response.output_parsed.pages
                 if len(pages) != count or any(
                     page.pageNumber != i or not page.text.strip() or "\x00" in page.text
+                    or (page.startMarker, page.endMarker) != markers[i - 1]
+                    or "MORA_PAGE_" in page.text
                     for i, page in enumerate(pages, 1)
                 ):
                     raise RetryableGenerationError("Invalid PDF page sequence or content")

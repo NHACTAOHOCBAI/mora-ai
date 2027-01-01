@@ -30,6 +30,7 @@ from app.services.chunking_service import extract_semantic_chunks_from_pages
 class OpenAiMigrationTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(app)
+        self.enterContext(patch("app.services.pdf_markers.token_hex", return_value="a204"))
 
     def test_follow_ups_use_contextual_retrieval(self):
         history = [{"sender": "assistant", "text": "Bốn điều kiện gây bế tắc (deadlock)."}]
@@ -458,12 +459,20 @@ class OpenAiMigrationTests(unittest.TestCase):
         self.assertEqual(instruction["type"], "input_text")
         prefix, data = file["file_data"].split(",", 1)
         self.assertEqual(prefix, "data:application/pdf;base64")
-        self.assertEqual(base64.b64decode(data), stream.getvalue())
+        marked = pypdf.PdfReader(io.BytesIO(base64.b64decode(data)))
+        self.assertEqual(len(marked.pages), 4)
+        for i, page in enumerate(marked.pages, 1):
+            text = page.extract_text()
+            self.assertIn(f"[MORA_PAGE_{i:04d}_START_A204]", text)
+            self.assertIn(f"[MORA_PAGE_{i:04d}_END_A204]", text)
+        self.assertIn("Full text page", marked.pages[0].extract_text())
+        self.assertNotIn(b"MORA_PAGE", stream.getvalue())
         self.assertEqual(sdk.with_options.call_args.kwargs["max_retries"], 0)
 
     @staticmethod
     def pdf_response(entries, status="completed"):
-        pages = [dict(pageNumber=n, text=text) for n, text in entries]
+        pages = [dict(pageNumber=n, text=text, startMarker=f"[MORA_PAGE_{n:04d}_START_A204]",
+                      endMarker=f"[MORA_PAGE_{n:04d}_END_A204]") for n, text in entries]
         return SimpleNamespace(status=status, usage=None, output_parsed=parser_service.ParsedPDF(pages=pages))
 
     def test_invalid_pdf_output_never_returns_partial_pages(self):
@@ -482,9 +491,43 @@ class OpenAiMigrationTests(unittest.TestCase):
                 self.assertNotIn("pages", response.json())
                 self.assertEqual(parse.call_count, 2)
 
+    def test_wrong_marker_and_marker_leak_are_rejected(self):
+        writer = pypdf.PdfWriter()
+        writer.add_blank_page(width=200, height=300).rotate(90)
+        buf = io.BytesIO()
+        writer.write(buf)
+        for field in ("startMarker", "endMarker", "text"):
+            with self.subTest(field=field), patch.object(parser_service, "get_client") as client:
+                parse = client.return_value.with_options.return_value.responses.parse
+                bad = self.pdf_response([(1, "example")])
+                setattr(bad.output_parsed.pages[0], field, "[MORA_PAGE_0002_END_A204]")
+                parse.return_value = bad
+                with self.assertRaises(RuntimeError):
+                    parser_service.parse_pdf_direct(buf.getvalue(), float("inf"))
+                self.assertEqual(parse.call_count, 2)
+
+    def test_markers_expand_rotated_crop_without_scaling_the_page(self):
+        writer = pypdf.PdfWriter()
+        page = writer.add_blank_page(width=400, height=600)
+        page.cropbox.lower_left = (10, 20)
+        page.cropbox.upper_right = (380, 560)
+        page.rotate(90)
+        buf = io.BytesIO()
+        writer.write(buf)
+        data, markers = parser_service.mark_pdf(buf.getvalue())
+        copy = pypdf.PdfReader(io.BytesIO(data)).pages[0]
+        self.assertEqual(copy.rotation, 0)
+        self.assertAlmostEqual(copy.cropbox.width, 540)
+        self.assertAlmostEqual(copy.cropbox.height, 370 + 48)
+        for label in markers[0]:
+            self.assertIn(label, copy.extract_text())
+        self.assertEqual(pypdf.PdfReader(io.BytesIO(buf.getvalue())).pages[0].rotation, 90)
+
     def test_whole_pdf_retry_respects_remaining_budget(self):
         doc = Mock()
         doc.__len__ = Mock(return_value=1)
+        self.enterContext(patch.object(parser_service, "mark_pdf", return_value=(
+            b"copy", [("[MORA_PAGE_0001_START_A204]", "[MORA_PAGE_0001_END_A204]")])))
         for first in [APITimeoutError(request=Mock()), self.pdf_response([], "incomplete")]:
             with (patch.object(parser_service, "get_client") as client,
                   patch.object(parser_service.pypdfium2, "PdfDocument", return_value=doc),
@@ -506,6 +549,8 @@ class OpenAiMigrationTests(unittest.TestCase):
     def test_pdf_expired_budget_prevents_another_request(self):
         doc = Mock()
         doc.__len__ = Mock(return_value=1)
+        self.enterContext(patch.object(parser_service, "mark_pdf", return_value=(
+            b"copy", [("[MORA_PAGE_0001_START_A204]", "[MORA_PAGE_0001_END_A204]")])))
         with (patch.object(parser_service, "get_client") as client,
               patch.object(parser_service.pypdfium2, "PdfDocument", return_value=doc),
               patch.object(parser_service, "time") as clock):
@@ -520,6 +565,8 @@ class OpenAiMigrationTests(unittest.TestCase):
     def test_provider_refusal_is_not_retried(self):
         doc = Mock()
         doc.__len__ = Mock(return_value=1)
+        self.enterContext(patch.object(parser_service, "mark_pdf", return_value=(
+            b"copy", [("[MORA_PAGE_0001_START_A204]", "[MORA_PAGE_0001_END_A204]")])))
         with (patch.object(parser_service, "get_client") as client,
               patch.object(parser_service.pypdfium2, "PdfDocument", return_value=doc)):
             parse = client.return_value.with_options.return_value.responses.parse
